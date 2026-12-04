@@ -78,6 +78,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now binds its writable `StateDirectory` onto `/data` (#106).
 
 ### Security
+- `curve25519-dalek` updated to 5.1.0 to fix RUSTSEC-2026-0620 (wrong scalar
+  multiplication results in the AVX-512 backend), and `sha2` updated from the
+  yanked 0.11.2 to 0.11.3 and `pin-project-lite` from the yanked 0.2.17 to
+  0.2.19.
 - Shell, exec, screen and SCP output queued for a peer that is not reading it is
   bounded (#107). A client that withheld its SSH window, or sent one packet of
   lines with large output, could grow russh's unbounded per-channel queue until
