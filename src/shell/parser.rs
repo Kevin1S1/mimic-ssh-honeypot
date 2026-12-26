@@ -52,11 +52,34 @@ pub fn substitution_at(line: &str, i: usize) -> Option<Substitution> {
     }
 }
 
-/// Bytes one pass over `line` reads at most looking for the end of each `$(`.
-/// An unclosed one is searched to the end of the line and so is every opener
-/// after it. Backticks need no charge: once one is unclosed, no later one opens.
-pub fn substitution_scan_cost(line: &str) -> usize {
-    line.match_indices("$(").map(|(i, _)| line.len() - i).sum()
+/// Whether one pass over `line` would read more than `limit` bytes looking for
+/// the end of unclosed `$(`, each of which is searched to the end of the line.
+/// Closed ones are skipped whole and cost one read. Backticks need no charge:
+/// once one is unclosed, no later one opens.
+pub fn scans_more_than(limit: usize, line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut quotes = Quotes::default();
+    let mut scanned = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if quotes.take_escaped() {
+            i += 1;
+            continue;
+        }
+        if let Some(end) = quotes.substitution_end(line, i) {
+            i = end;
+            continue;
+        }
+        if !quotes.single && bytes[i..].starts_with(b"$(") {
+            scanned += bytes.len() - i;
+            if scanned > limit {
+                return true;
+            }
+        }
+        quotes.toggle(char::from(bytes[i]));
+        i += 1;
+    }
+    false
 }
 
 fn backtick_at(bytes: &[u8], start: usize) -> Option<Substitution> {

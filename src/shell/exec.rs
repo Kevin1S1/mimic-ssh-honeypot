@@ -17,8 +17,7 @@ impl Shell {
     pub fn execute(&mut self, line: &str) -> Output {
         self.captures.clear();
 
-        if line.len() > MAX_LINE_BYTES
-            || parser::substitution_scan_cost(line) > MAX_SUBSTITUTION_SCAN_BYTES
+        if line.len() > MAX_LINE_BYTES || parser::scans_more_than(MAX_SUBSTITUTION_SCAN_BYTES, line)
         {
             self.last_status = REFUSED_STATUS;
             return Output::written("", commands::FORK_REFUSED, REFUSED_STATUS);
