@@ -42,7 +42,7 @@ fn fake_resolve(host: &str) -> String {
 }
 
 fn capture_endpoint(shell: &mut Shell, tool: &str, url: String, dest: String) {
-    shell.captures.push(Capture::Download {
+    shell.capture(Capture::Download {
         tool: tool.to_string(),
         url,
         dest,

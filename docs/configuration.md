@@ -40,6 +40,7 @@ host_key_dir       = "/data/host_keys"  # persisted Ed25519, RSA + ECDSA keys
 # a daily-rotated file there, for log shippers and manual reads.
 dir            = "/data/logs"
 # retention_days = 30           # omit to keep logs forever
+# max_total_bytes = 2147483648  # stop writing files past 2 GiB; omit for no limit
 
 [auth]
 # accept_all   – every password succeeds immediately (maximum interaction)
@@ -60,8 +61,13 @@ accept_after = 2
 |---|---|---|
 | `accept_all` | Every password works on the first try | Maximum attacker interaction, capturing commands |
 | `reject_all` | Always rejects — captures creds but never grants a shell | Passive credential harvesting only |
-| `accept_after` | Rejects the first N−1 attempts and accepts the Nth (`accept_after = 2` → the second password works) | Realistic; attackers expect a few tries |
+| `accept_after` | Rejects the first N−1 passwords of a source address and accepts the Nth (`accept_after = 2` → the second password works) | Realistic; attackers expect a few tries |
 | `credentials` | Only specific pairs succeed | Targeted studies |
+
+`accept_after` counts across connections, because most bots try one password per
+connection. A login that was accepted once keeps working, from any address, and
+that source gets no second password for the same account. This is held in memory
+only and starts over with every restart. IPv6 sources are counted per /64.
 
 `accept_after` must be `1..=6`. `0` would silently mean `accept_all`, and the
 server enforces Debian's `MaxAuthTries 6`, so a larger value disconnects the

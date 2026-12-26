@@ -1,4 +1,8 @@
+use std::collections::BTreeMap;
+
 use super::{parser, Shell};
+
+const OUT_OF_TIME_STATUS: i32 = 1;
 
 impl Shell {
     // ponytail: every variable shows up in `env`, track exported names once a
@@ -6,6 +10,10 @@ impl Shell {
     pub(super) fn assign(&mut self, assignments: &[(&str, &str)]) -> i32 {
         let mut status = 0;
         for (name, raw) in assignments {
+            // Assignments never reach `dispatch`, which checks this for commands.
+            if self.vfs.out_of_time() {
+                return OUT_OF_TIME_STATUS;
+            }
             let value = self.assigned_value(raw);
             if raw.contains("$(") || raw.contains('`') {
                 status = self.last_status;
@@ -20,13 +28,16 @@ impl Shell {
         assignments: &[(&str, &str)],
         run: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let before: Vec<_> = assignments
-            .iter()
-            .map(|(name, _)| (*name, self.env.get(name).map(str::to_string)))
-            .collect();
+        // One copy per name: a script line may repeat a name any number of times.
+        let mut before = BTreeMap::new();
+        for (name, _) in assignments {
+            before
+                .entry(*name)
+                .or_insert_with(|| self.env.get(name).map(str::to_string));
+        }
         self.assign(assignments);
         let result = run(self);
-        for (name, value) in before.into_iter().rev() {
+        for (name, value) in before {
             match value {
                 Some(value) => self.env.set(name, &value),
                 None => {
@@ -66,6 +77,18 @@ mod tests {
     fn an_assignment_before_a_command_lasts_for_that_command() {
         assert_eq!(run("X=1; X=2 printenv | grep ^X= ; echo $X"), "1\n");
         assert_eq!(run("Y=2 env | grep Y=2; echo [$Y]"), "Y=2\n[]\n");
+        assert_eq!(run("X=1; X=2 X=3 printenv | grep X= ; echo $X"), "X=3\n1\n");
+    }
+
+    #[test]
+    fn a_line_that_is_out_of_time_assigns_nothing_more() {
+        let mut shell = Shell::new("root", "debian");
+        shell.line_time = std::time::Duration::ZERO;
+        shell.execute("X=5; Y=6");
+        assert_eq!(shell.env.get("X").or(shell.env.get("Y")), None);
+
+        shell.line_time = Shell::MAX_LINE_TIME;
+        assert_eq!(shell.execute("X=5; echo $X").stdout, "5\n");
     }
 
     #[test]

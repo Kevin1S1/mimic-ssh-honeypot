@@ -79,6 +79,11 @@ An uploaded ELF binary that is executable exits 0 without output, as a dropper
 that goes to the background would. It is never run. Other binary data fails with
 `Exec format error`, including the placeholder files `wget` and `curl` leave.
 
+Files live as long as the connection: what one channel uploads or writes is there
+for the next one. Working directory, environment and `su` start over with each
+channel, as they do on a real host. A new connection starts from the original
+snapshot.
+
 ## Where the emulation deliberately stops
 
 **The shell has no control structures.** `for`, `while`, `if`, `case`, functions

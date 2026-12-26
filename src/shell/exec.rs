@@ -11,16 +11,28 @@ impl Shell {
         self.captures.clear();
 
         if self.nesting == 0 {
-            self.subst_budget = commands::MAX_COMMAND_OUTPUT_BYTES;
-            self.dispatch_budget = commands::MAX_DISPATCHES_PER_LINE;
-            self.owed_delay = std::time::Duration::ZERO;
-
-            self.subst_stderr.clear();
             if self.park_heredoc(line) {
                 return Output::default();
             }
+            self.begin_line();
+            let out = self.run_segments(line);
+            self.vfs.set_work_deadline(None);
+            return out;
         }
+        self.run_segments(line)
+    }
 
+    pub(super) fn begin_line(&mut self) {
+        self.subst_budget = commands::MAX_COMMAND_OUTPUT_BYTES;
+        self.dispatch_budget = commands::MAX_DISPATCHES_PER_LINE;
+        self.capture_budget = Self::MAX_CAPTURE_BYTES_PER_LINE;
+        self.owed_delay = std::time::Duration::ZERO;
+        self.subst_stderr.clear();
+        self.vfs
+            .set_work_deadline(Some(std::time::Instant::now() + self.line_time));
+    }
+
+    fn run_segments(&mut self, line: &str) -> Output {
         let mut out = Output::default();
         let mut ran_status = None;
 

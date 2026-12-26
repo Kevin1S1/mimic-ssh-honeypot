@@ -148,6 +148,7 @@ impl Shell {
         body: String,
     ) -> Output {
         self.pending = None;
+        self.begin_line();
 
         self.heredoc_log = Some(format!("{raw}\n{body}{}", doc.delimiter));
 

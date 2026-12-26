@@ -72,11 +72,19 @@ dir = "/data/logs"
 # every file indefinitely.
 retention_days = 30
 
+# Ceiling (in bytes) for all log files in `dir` together. Retention only bounds
+# age, so a client that floods events could otherwise fill the disk that also
+# holds the host keys and the quarantine. Past the ceiling new records go to
+# stdout only, and a `log_file_cap` event is logged; nothing is deleted for it.
+# Omit it for no limit.
+max_total_bytes = 2147483648
+
 [auth]
 # Acceptance strategy. One of:
 #   accept_all   — every password succeeds on the first try
 #   reject_all   — capture credentials without ever granting a shell
-#   accept_after — succeed once a session has made `accept_after` attempts
+#   accept_after — succeed on a source address's Nth password, counted across
+#                  connections; a login that worked once keeps working
 #   credentials  — only the username/password pairs listed below succeed
 mode = "accept_after"
 # Must be 1..=6. The server enforces Debian's MaxAuthTries of 6, so a larger

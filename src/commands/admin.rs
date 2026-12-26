@@ -193,7 +193,7 @@ fn change_password(shell: &mut Shell, line: &str) -> Result<(), String> {
             "chpasswd: line '{line}': user '{user}' does not exist\n"
         ));
     }
-    shell.captures.push(Capture::PasswordChange {
+    shell.capture(Capture::PasswordChange {
         target: user.to_string(),
         password: password.to_string(),
     });

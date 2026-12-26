@@ -1,4 +1,4 @@
-﻿use crate::commands::CommandResult;
+﻿use crate::commands::{CommandResult, MAX_COMMAND_OUTPUT_BYTES};
 use crate::shell::Shell;
 use crate::vfs::{NodeId, Vfs};
 
@@ -183,6 +183,9 @@ fn grep_file(
     out: &mut String,
     any_match: &mut bool,
 ) {
+    if vfs.out_of_time() || out.len() > MAX_COMMAND_OUTPUT_BYTES {
+        return;
+    }
     let Some(bytes) = vfs.node(id).file_bytes() else {
         return;
     };

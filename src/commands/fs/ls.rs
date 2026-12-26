@@ -1,7 +1,7 @@
 use super::format::{
     allocated_kib, format_time, gid_name, human_size, mode_string, node_size, uid_name,
 };
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, MAX_COMMAND_OUTPUT_BYTES};
 use crate::shell::Shell;
 use crate::vfs::nodes::NodeKind;
 use crate::vfs::{NodeId, Vfs};
@@ -66,6 +66,9 @@ pub fn ls(shell: &Shell, args: &[String]) -> CommandResult {
     let mut status = 0;
 
     for path in paths.iter() {
+        if out.len() > MAX_COMMAND_OUTPUT_BYTES {
+            break;
+        }
         let Some(target) = shell.vfs.resolve(shell.cwd, path) else {
             errs.push_str(&format!(
                 "ls: cannot access '{path}': No such file or directory\n"

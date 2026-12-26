@@ -1,6 +1,6 @@
 use super::terminal::{BACKSPACE, CTRL_C, DELETE};
 use super::{
-    send_if_any, MimicHandler, MAX_COMMAND_LEN, MAX_PENDING_OUTPUT_BYTES,
+    off_the_reactor, send_if_any, MimicHandler, MAX_COMMAND_LEN, MAX_PENDING_OUTPUT_BYTES,
     QUEUED_WRITE_OVERHEAD_BYTES,
 };
 use crate::shell::line::{is_continuation, Reaction};
@@ -163,7 +163,7 @@ impl MimicHandler {
         session: &mut Session,
     ) -> Result<bool, russh::Error> {
         let ended = if self.shell().pending.as_ref().is_some_and(|p| p.echoes()) {
-            let output = self.shell().resume(line);
+            let output = off_the_reactor(|| self.shell().resume(line));
             self.log_closed_heredoc();
             self.deliver(channel, &output, session).await?
         } else {
@@ -284,7 +284,7 @@ impl MimicHandler {
             }
         }
 
-        if let Some(output) = self.shell().finish_heredoc_at_eof() {
+        if let Some(output) = off_the_reactor(|| self.shell().finish_heredoc_at_eof()) {
             self.log_closed_heredoc();
             if self.deliver(channel, &output, session).await? {
                 return Ok(());
@@ -307,7 +307,7 @@ impl MimicHandler {
         session: &mut Session,
     ) -> Result<bool, russh::Error> {
         if self.shell().pending.is_some() {
-            let output = self.shell().resume(line);
+            let output = off_the_reactor(|| self.shell().resume(line));
             self.log_closed_heredoc();
             return self.deliver(channel, &output, session).await;
         }

@@ -82,6 +82,18 @@ pub enum Capture {
     },
 }
 
+impl Capture {
+    fn texts_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Capture::Download { tool, url, dest } => vec![tool, url, dest],
+            Capture::ScriptCommand { line, .. } => vec![line],
+            Capture::PasswordChange { target, password } | Capture::SuAuth { target, password } => {
+                vec![target, password]
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Screen {
     Top(commands::system::TopScreen),
@@ -128,6 +140,13 @@ pub struct Shell {
 
     pub dispatch_budget: u32,
 
+    pub(crate) line_time: std::time::Duration,
+
+    capture_budget: usize,
+
+    /// Captures of the last line that no longer fitted its capture budget.
+    pub dropped_captures: usize,
+
     subst_budget: usize,
 
     subst_stderr: String,
@@ -163,7 +182,11 @@ impl Shell {
     }
 
     pub fn with_persona(username: &str, hostname: &str, persona: Persona) -> Self {
-        let mut vfs = snapshot::build(hostname, &persona);
+        let vfs = snapshot::build(hostname, &persona);
+        Self::with_vfs(username, hostname, persona, vfs)
+    }
+
+    pub fn with_vfs(username: &str, hostname: &str, persona: Persona, mut vfs: Vfs) -> Self {
         let account = Account::named(username);
         let home = account.ensure_home(&mut vfs);
         let env = Env::login(account.name, &account.home, hostname);
@@ -184,6 +207,9 @@ impl Shell {
             login: crate::clock::now(),
             nesting: 0,
             dispatch_budget: commands::MAX_DISPATCHES_PER_LINE,
+            line_time: Self::MAX_LINE_TIME,
+            capture_budget: Self::MAX_CAPTURE_BYTES_PER_LINE,
+            dropped_captures: 0,
             subst_budget: commands::MAX_COMMAND_OUTPUT_BYTES,
             subst_stderr: String::new(),
             stdin: None,
@@ -210,6 +236,37 @@ impl Shell {
     // Longest pause one submitted line can ask for. While the SSH layer waits
     // it out the session reads no input (not even ^C), so it stays short.
     pub const MAX_OWED_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+    // Longest one submitted line may keep a thread busy. The dispatch and output
+    // caps do not bound this: hashing one file a thousand times is a single
+    // dispatch with almost no output.
+    pub const MAX_LINE_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+    // What one line may add to the event log. Every capture is held in memory
+    // until the line ends and then becomes one JSON record, so each is charged
+    // for the record around it as well as for its text.
+    pub const MAX_CAPTURE_BYTES_PER_LINE: usize = 1024 * 1024;
+    const CAPTURE_OVERHEAD_BYTES: usize = 512;
+    pub const MAX_CAPTURE_TEXT_BYTES: usize = 4096;
+
+    /// Records something for the event log, shortened to
+    /// `MAX_CAPTURE_TEXT_BYTES` per text and counted as dropped once the line
+    /// has used up its capture budget.
+    pub fn capture(&mut self, mut capture: Capture) {
+        let mut cost = Self::CAPTURE_OVERHEAD_BYTES;
+        for text in capture.texts_mut() {
+            commands::truncate_stream(text, Self::MAX_CAPTURE_TEXT_BYTES);
+            // Truncating keeps the buffer, and it is the buffer that is held.
+            text.shrink_to_fit();
+            cost += text.len();
+        }
+        if cost > self.capture_budget {
+            self.dropped_captures += 1;
+            return;
+        }
+        self.capture_budget -= cost;
+        self.captures.push(capture);
+    }
 
     /// Records time an emulated command would have blocked for.
     pub fn owe_delay(&mut self, secs: f64) {

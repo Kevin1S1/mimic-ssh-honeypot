@@ -1,5 +1,5 @@
 ﻿use crate::commands::file_read::{read_vfs_file, Access, ReadFailure};
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, MAX_COMMAND_OUTPUT_BYTES};
 use crate::shell::Shell;
 
 pub fn cat(shell: &Shell, args: &[String]) -> CommandResult {
@@ -19,6 +19,9 @@ pub fn cat(shell: &Shell, args: &[String]) -> CommandResult {
                 errs.push_str(&format!("cat: {arg}: {}\n", failure.reason()));
                 status = 1;
             }
+        }
+        if out.len() > MAX_COMMAND_OUTPUT_BYTES {
+            break;
         }
     }
 
@@ -121,6 +124,9 @@ fn head_tail(shell: &Shell, args: &[String], from_end: bool) -> CommandResult {
             out.push_str(&format!("==> {path} <==\n"));
         }
         out.push_str(&select_slice(&bytes, count, by_bytes, from_end));
+        if out.len() > MAX_COMMAND_OUTPUT_BYTES {
+            break;
+        }
     }
 
     CommandResult::streams(out, errs, status)

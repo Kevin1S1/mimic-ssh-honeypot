@@ -144,13 +144,18 @@ fn run_lines(shell: &mut Shell, text: &str) -> CommandResult {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        if shell.vfs.out_of_time() {
+            break;
+        }
         let result = shell.execute(line);
 
-        collected.push(Capture::ScriptCommand {
+        let inner = std::mem::take(&mut shell.captures);
+        shell.capture(Capture::ScriptCommand {
             line: line.to_string(),
             status: result.status,
         });
         collected.append(&mut shell.captures);
+        collected.extend(inner);
 
         out.push_str(&result.stdout);
         errs.push_str(&result.stderr);

@@ -43,6 +43,9 @@ MIMIC is protected against resource exhaustion attacks:
 - **VFS limits** cap each filesystem tree to 2,000 nodes and 8 MiB of total file content, preventing RAM exhaustion from recursive `mkdir` loops or `cp`-amplifying an SCP upload (the quarantine store keeps the configured upload capture, so no forensic data is lost). Output redirection (`cmd > file`) writes through the same cap, and a refused write is reported to the client as `No space left on device` rather than being silently dropped.
 - **Environment and Process limits** strictly cap string lengths, variable counts, and prevent memory leaks.
 - **Per-command output cap** (`MAX_COMMAND_OUTPUT_BYTES = 1 MiB`) truncates any single command's output at the dispatch layer, preventing memory amplification from `cat`/`find`/`grep` on large VFS content. The cap is shared between the command's stdout and stderr, so splitting what it writes across the two streams cannot buy a second helping. The same ceiling applies to a whole command line, so chaining (`cat big; cat big; …`) cannot multiply it by the number of segments the 4096-byte input limit allows; to the command-substitution output one line may splice into itself (`echo $(cat big)$(cat big)…`), which glob expansion draws on as well, since symlinks let a short pattern match exponentially often, and so does `~`, whose value the client sets through `HOME`; and to the stderr those substitutions accumulate on the way, which is held for the outer line rather than spliced into the value.
+- **Time per line.** The caps above count dispatches and output, not work: hashing one file a thousand times is a single dispatch that prints little. A submitted line is therefore cut off after 2 s (`Shell::MAX_LINE_TIME`), checked at every dispatch, variable assignment, file read and directory walk. Commands also run off the async worker, so the accept loop and other sessions keep going meanwhile.
+- **Event budget per line.** Commands run by a script, downloads and password changes are held in memory until the line ends and then logged. Each text is cut at 4096 bytes and one line may add at most 1 MiB; what does not fit is counted in a `captures_dropped` event.
+- **Log size.** `logging.max_total_bytes` stops file logging at a total size. Retention alone bounds only the age of the files.
 - **Command-substitution nesting cap.** `$(…)` and `$((…))` recurse during expansion, before any command is dispatched, so the shell checks the command-nesting cap (`MAX_NESTED_COMMANDS = 16`) itself rather than relying on `dispatch` to notice. A deeply nested line (`$($($(…)))`) would otherwise overflow the stack and abort the whole daemon rather than one session.
 - **One active channel per connection** prevents SSH channel floods from bypassing the connection limiter and keeps connection-scoped shell/SCP state isolated. A new channel may open after the active one closes.
 - **Idle timeouts** ensure dead connections are reaped aggressively.
@@ -113,7 +116,7 @@ Everything an attacker sends crosses a single trust boundary into the **network 
 3. **No real filesystem or network access** in `src/shell`, `src/vfs`, `src/commands` (test-enforced).
 4. **Every attacker-controlled allocation is bounded** (connections, sessions, VFS nodes and content bytes, env, command length, history, upload size, per-command output).
 5. **Real disk writes are confined** to host keys and the content-addressed, non-executable quarantine store.
-6. **One session cannot affect another** or the listener (task isolation + RAII connection slots + unwinding release builds).
+6. **One session cannot affect another** or the listener (task isolation + RAII connection slots + unwinding release builds). The only state sessions share on purpose is which logins `accept_after` has granted; files, history and environment never carry over.
 7. **The VFS arena stays acyclic and every walk over it terminates** — no emulated command may construct state that makes path rendering or a recursive walk run forever.
 8. **Ephemeral state does not persist across daily resets** — quarantine data, VFS modifications, and session artifacts are wiped daily; only host keys survive to maintain fingerprint stability.
 
@@ -130,8 +133,12 @@ the one gap that did exist (the SFTP request path) hard to notice. They are:
 | Active channels per connection | 1 | `network/ssh.rs` | Channel flood past the limiter |
 | Auth attempts per connection | 6 (`max_auth_attempts`) | `network/ssh.rs` | Password spraying on one socket |
 | Session lifetime | `max_session_secs` | `network/ssh.rs` watchdog | Indefinite resource hold |
+| Logins remembered for `accept_after` | 4,096 entries per table, hashed | `network/ssh/logins.rs` | Memory growth from many sources or credentials |
 | Login grace time | 120 s | `network/ssh.rs` watchdog | Unauthenticated slot exhaustion |
 | Command line (interactive and exec) | 4096 bytes | `network/ssh.rs`, `shell/line.rs` | Parser/log bloat |
+| Time one line may run | 2 s | `shell/mod.rs`, `vfs/mod.rs` | CPU burn that dispatch and output caps do not see |
+| Events one line may log | 1 MiB, 4096 bytes per text | `shell/mod.rs` | Nested scripts multiplying log and memory use |
+| Log files on disk | `logging.max_total_bytes` (2 GiB in the shipped config, unset by default) | `logging/capped.rs` | Event flood filling the disk |
 | Shell history | 1000 entries | `shell/line.rs` | Per-session growth |
 | Environment | 256 vars × 4096 bytes | `shell/env.rs` | `export` flood |
 | Command output (stdout + stderr, shared) | 1 MiB | `commands/mod.rs` dispatch | Output amplification |
