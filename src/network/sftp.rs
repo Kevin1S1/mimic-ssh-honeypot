@@ -1,4 +1,4 @@
-use super::digest::finish_sha256_hex;
+use super::digest::{finish_sha256_hex, sha256_hex};
 use crate::shell::Shell;
 use crate::vfs::{Metadata, NodeKind, Vfs, DEFAULT_FILE_MODE, S_IFDIR, S_IFREG};
 use sha2::{Digest, Sha256};
@@ -68,6 +68,8 @@ pub struct SftpCompletedUpload {
     pub payload_sha256: String,
 
     pub truncated: bool,
+
+    pub interrupted: bool,
 }
 
 enum SftpHandle {
@@ -85,9 +87,21 @@ enum SftpHandle {
         data: Vec<u8>,
         size: u64,
         hasher: Sha256,
+        out_of_order: bool,
         mode: u32,
         truncated: bool,
     },
+}
+
+// The streamed hash covers uploads larger than what is stored, but it is only
+// the hash of the file while the client writes front to back. After a seek the
+// stored bytes are the only correct source.
+fn payload_digest(streamed: Sha256, out_of_order: bool, stored: &[u8]) -> String {
+    if out_of_order {
+        sha256_hex(stored)
+    } else {
+        finish_sha256_hex(streamed)
+    }
 }
 
 pub struct SftpSession {
@@ -180,6 +194,7 @@ impl SftpSession {
                 data,
                 size,
                 hasher,
+                out_of_order,
                 mode,
                 truncated,
             } = handle
@@ -192,7 +207,7 @@ impl SftpSession {
                             .vfs
                             .add_file(parent, &name, data.clone(), mode, shell.uid, shell.gid);
                     }
-                    let payload_sha256 = finish_sha256_hex(hasher);
+                    let payload_sha256 = payload_digest(hasher, out_of_order, &data);
                     completed.push(SftpCompletedUpload {
                         name,
                         dest_path,
@@ -201,6 +216,7 @@ impl SftpSession {
                         size,
                         payload_sha256,
                         truncated,
+                        interrupted: true,
                     });
                 }
             }
@@ -401,6 +417,7 @@ impl SftpSession {
                             data: Vec::new(),
                             size: 0,
                             hasher: Sha256::new(),
+                            out_of_order: false,
                             mode,
                             truncated: false,
                         },
@@ -472,12 +489,16 @@ impl SftpSession {
                     data,
                     size,
                     hasher,
+                    out_of_order,
                     truncated,
                     ..
                 }) = self.handles.get_mut(handle)
                 {
-                    hasher.update(chunk);
-                    *size += chunk.len() as u64;
+                    if raw_offset == *size {
+                        hasher.update(chunk);
+                    } else {
+                        *out_of_order = true;
+                    }
 
                     let mut grow_to = |data: &mut Vec<u8>, end: usize| -> bool {
                         if end <= data.len() {
@@ -493,6 +514,7 @@ impl SftpSession {
                     };
 
                     let raw_end = raw_offset.saturating_add(chunk.len() as u64);
+                    *size = (*size).max(raw_end);
                     if raw_end <= max_upload_bytes && raw_end <= usize::MAX as u64 {
                         let offset = raw_offset as usize;
                         let end = raw_end as usize;
@@ -539,6 +561,7 @@ impl SftpSession {
                         data,
                         size,
                         hasher,
+                        out_of_order,
                         mode,
                         truncated,
                     } = h
@@ -557,7 +580,7 @@ impl SftpSession {
                                 shell.gid,
                             );
                         }
-                        let payload_sha256 = finish_sha256_hex(hasher);
+                        let payload_sha256 = payload_digest(hasher, out_of_order, &data);
                         completed.push(SftpCompletedUpload {
                             name,
                             dest_path,
@@ -566,6 +589,7 @@ impl SftpSession {
                             size,
                             payload_sha256,
                             truncated,
+                            interrupted: false,
                         });
                     }
                     put_status(out, id, SSH_FX_OK, "OK");
@@ -1205,6 +1229,44 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].name, "dropped.bin");
         assert_eq!(pending[0].data, b"data-before-drop");
+        assert!(pending[0].interrupted);
+    }
+
+    #[test]
+    fn an_upload_written_out_of_order_is_hashed_as_the_file_it_became() {
+        let upload = |writes: &[(u64, &[u8])]| {
+            let mut session = SftpSession::new();
+            let mut shell = test_shell();
+            let open = make_pkt(SSH_FXP_OPEN, |p| {
+                put_u32(p, 1);
+                put_str(p, "/tmp/x");
+                put_u32(p, SSH_FXF_WRITE);
+                put_u32(p, 0);
+            });
+            let (reply, _) = session.feed(&open, &mut shell, 1024);
+            let handle = get_bytes(&mut &reply[9..]).unwrap().to_vec();
+            for (offset, chunk) in writes {
+                let write = make_pkt(SSH_FXP_WRITE, |p| {
+                    put_u32(p, 2);
+                    put_bytes(p, &handle);
+                    put_u64(p, *offset);
+                    put_bytes(p, chunk);
+                });
+                session.feed(&write, &mut shell, 1024);
+            }
+            session.into_pending_uploads(&mut shell).remove(0)
+        };
+
+        for (writes, file) in [
+            (vec![(0, &b"AAAA"[..]), (0, b"BBBB")], &b"BBBB"[..]),
+            (vec![(4, &b"tail"[..]), (0, b"head")], b"headtail"),
+            (vec![(0, &b"head"[..]), (4, b"tail")], b"headtail"),
+        ] {
+            let done = upload(&writes);
+            assert_eq!(done.data, file);
+            assert_eq!(done.size, file.len() as u64);
+            assert_eq!(done.payload_sha256, sha256_hex(file));
+        }
     }
 
     #[test]

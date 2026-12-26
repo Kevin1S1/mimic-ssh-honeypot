@@ -45,6 +45,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Variable assignments, `~`, globs and `**` in arithmetic are supported.
   - `busybox` answers an unknown applet with `applet not found`.
   - `wget` and `curl` print their progress to stderr instead of stdout.
+- Gaps in what a session leaves behind as evidence (#117):
+  - An SCP upload cut off by a disconnect or timeout was lost without a trace.
+    The part that arrived is now quarantined and logged, as SFTP already did.
+    `upload` events carry a new `interrupted` field for both.
+  - An SFTP client that overwrote or wrote out of order got a `sha256` and
+    `size` that did not match the stored file.
+  - `client_banner` was logged only after a login. It now covers every client,
+    including scanners that never authenticate or do not speak SSH.
+  - `docs/logging.md` called the key field `fingerprint`; it is
+    `key_fingerprint`.
 - Fingerprinting tells that set the emulation apart from a real
   `OpenSSH_9.2p1 Debian-2+deb12u3` host (#108):
   - `sleep` returned instantly. It now holds the reply back for the requested

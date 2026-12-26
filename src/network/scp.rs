@@ -80,6 +80,8 @@ pub struct CompletedFile {
     pub payload_sha256: String,
 
     pub truncated: bool,
+
+    pub interrupted: bool,
 }
 
 struct Incoming {
@@ -129,6 +131,7 @@ impl Incoming {
             size: self.size,
             payload_sha256: finish_sha256_hex(self.hasher),
             truncated: self.truncated,
+            interrupted: false,
         }
     }
 }
@@ -188,6 +191,22 @@ impl ScpSink {
         }
 
         (acks, done)
+    }
+
+    /// The file still being received when the transfer broke off. Its size and
+    /// hash describe the bytes that arrived, not the size the client announced.
+    pub fn take_unfinished(&mut self) -> Option<CompletedFile> {
+        let file = self.file.take()?;
+        let received = file.size - file.remaining;
+        let interrupted = !file.body_complete();
+        if received == 0 && interrupted {
+            return None;
+        }
+        Some(CompletedFile {
+            size: received,
+            interrupted,
+            ..file.into_completed(self.dirs.join("/"))
+        })
     }
 
     fn finish_file(&mut self) -> CompletedFile {
@@ -328,6 +347,26 @@ mod tests {
 
         assert_eq!(files[0].payload_sha256, sha256_hex(body));
         assert_ne!(files[0].payload_sha256, sha256_hex(&body[..4]));
+    }
+
+    #[test]
+    fn a_transfer_that_breaks_off_yields_the_bytes_received() {
+        let mut sink = ScpSink::new("/tmp/".into(), false, 1024);
+        assert!(sink.take_unfinished().is_none(), "nothing announced yet");
+
+        sink.feed(b"C0755 100 bot.elf\n");
+        assert!(sink.take_unfinished().is_none(), "announced, nothing sent");
+
+        sink.feed(b"C0755 100 bot.elf\npartial");
+        let file = sink.take_unfinished().expect("partial file");
+        assert_eq!((file.name.as_str(), file.size), ("bot.elf", 7));
+        assert_eq!(file.data, b"partial");
+        assert_eq!(file.payload_sha256, sha256_hex(b"partial"));
+        assert!(file.interrupted && !file.truncated);
+
+        sink.feed(b"C0755 4 whole\ndata");
+        let file = sink.take_unfinished().expect("body arrived in full");
+        assert!(!file.interrupted, "only the final status byte is missing");
     }
 
     #[test]
