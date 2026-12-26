@@ -7,6 +7,7 @@ pub(crate) enum ReadFailure {
     Denied,
     Directory,
     NotRegular,
+    OutOfTime,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,9 @@ pub(crate) fn read_vfs_file<'a>(
     path: &str,
     access: Access,
 ) -> Result<Cow<'a, [u8]>, ReadFailure> {
+    if shell.vfs.out_of_time() {
+        return Err(ReadFailure::OutOfTime);
+    }
     let id = shell
         .vfs
         .resolve(shell.cwd, path)
@@ -41,6 +45,7 @@ impl ReadFailure {
             ReadFailure::Missing => "No such file or directory",
             ReadFailure::Denied => "Permission denied",
             ReadFailure::Directory | ReadFailure::NotRegular => "Is a directory",
+            ReadFailure::OutOfTime => "Cannot allocate memory",
         }
     }
 }

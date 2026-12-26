@@ -7,6 +7,7 @@ Set a log directory to additionally write the same lines to a daily-rotated file
 [logging]
 dir            = "/data/logs"   # writes mimic.YYYY-MM-DD.jsonl here
 # retention_days = 30           # optional; omit to keep logs forever
+# max_total_bytes = 2147483648  # optional; omit for no size limit
 ```
 
 - Files are named `mimic.<date>.jsonl` and rotate once per day, so a shipper can
@@ -18,6 +19,10 @@ dir            = "/data/logs"   # writes mimic.YYYY-MM-DD.jsonl here
   appender's own `mimic.<date>.jsonl` files are ever removed, so pointing `dir`
   at a directory holding other data is safe. Removals are logged as
   `log_retention_pruned`.
+- `max_total_bytes` caps the size of all log files together. Past it, new
+  records go to stdout only until retention (or you) frees space, and
+  `log_file_cap` is logged. Old files are never deleted to make room, so a flood
+  of events cannot erase earlier evidence.
 - Stdout logging stays on regardless, so `docker compose logs -f` /
   `journalctl -u mimic -f` keep working alongside the files.
 - In Docker, point `dir` at a path on the writable `/data` volume (the compose
@@ -84,7 +89,7 @@ docker logs mimic | jq 'select(.fields.event=="download") | .fields.url'
 
 ## Every event, and what carries it
 
-Eighteen event types share one envelope. `sensor_name`, `boot_id`, `event_kind`,
+Twenty event types share one envelope. `sensor_name`, `boot_id`, `event_kind`,
 `event_category`, `event_dataset` and `ecs_version` are on all of them;
 everything that happens inside a session also carries `session_id`, `peer`,
 `src_ip` and `src_port`. The last four are the ECS classification fields, emitted
@@ -95,9 +100,10 @@ by the sensor rather than bolted on by each operator's shipper — see
 achieved something: a login that worked, and a payload that landed. Failed
 logins, commands and connections stay `INFO` — on an internet-facing sensor they
 are the background radiation, and raising them would drown the two that matter.
-The remaining `WARN`s (`accept_error`, `quarantine_session_cap`,
-`quarantine_global_cap`, `quarantine_error`) are the sensor itself degrading. So
-`level=WARN` alone is a usable alert filter with no lookup table.
+The remaining `WARN`s (`accept_error`, `captures_dropped`, `log_file_cap`,
+`quarantine_session_cap`, `quarantine_global_cap`, `quarantine_error`) are the
+sensor itself degrading. So `level=WARN` alone is a usable alert filter with no
+lookup table.
 
 | `event` | Level | Session-scoped | What it means |
 |---|---|---|---|
@@ -105,11 +111,13 @@ The remaining `WARN`s (`accept_error`, `quarantine_session_cap`,
 | `shutdown` | INFO | no | SIGTERM/SIGINT received; buffered log lines are flushed. |
 | `accept_error` | WARN | no | The accept loop failed on one connection. |
 | `log_retention_pruned` | INFO | no | The retention sweep deleted rotated log files past `logging.retention_days`. |
+| `log_file_cap` | WARN | no | Log files reached `logging.max_total_bytes`; new records go to stdout only. |
 | `connection_rejected` | INFO | **no `session_id`** | Refused before a session existed (`per_ip_limit` / `global_limit`). |
 | `connection_opened` | INFO | yes | A session was created. |
 | `client_banner` | INFO | yes | The client's SSH version string, at first channel open. |
 | `auth_attempt` | INFO / **WARN** if `accepted` | yes | A credential was offered. Carries `password` (cleartext) or a public-key `fingerprint`. |
 | `command` | INFO | yes | A command line ran. Carries `source` and `status`. |
+| `captures_dropped` | WARN | yes | One line produced more script and download events than its budget holds. Carries `count`, the number not logged. |
 | `download` | INFO | yes | A remote endpoint was named (`wget`/`curl`/`nc`, or a `python3`/`perl` one-liner). No real request was made. |
 | `subsystem_request` | INFO | yes | A subsystem (e.g. SFTP) was requested. |
 | `upload` | WARN | yes | An SCP/SFTP payload was captured to the quarantine store. |

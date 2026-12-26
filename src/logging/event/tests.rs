@@ -122,8 +122,10 @@ fn every_event_carries_the_envelope_and_the_right_level() {
         login_timeout(1, peer());
         connection_closed(1, peer(), 1, 1);
         log_retention_pruned(2, 30);
+        log_file_cap(1024);
+        captures_dropped(1, peer(), 7);
     });
-    assert_eq!(events.len(), 19, "one line per event, every type covered");
+    assert_eq!(events.len(), 21, "one line per event, every type covered");
 
     for event in &events {
         let f = fields(event);
@@ -148,6 +150,8 @@ fn every_event_carries_the_envelope_and_the_right_level() {
 
     assert_eq!(level_of("auth_attempt", Some(true)), "WARN");
     assert_eq!(level_of("upload", None), "WARN");
+    assert_eq!(level_of("log_file_cap", None), "WARN");
+    assert_eq!(level_of("captures_dropped", None), "WARN");
 
     assert_eq!(level_of("auth_attempt", Some(false)), "INFO");
     assert_eq!(level_of("command", None), "INFO");

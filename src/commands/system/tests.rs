@@ -87,6 +87,8 @@ fn a_script_that_fans_out_into_itself_is_stopped_by_the_dispatch_budget() {
     // Four self-calls per line with stderr discarded: 4^16 dispatches if only
     // the nesting depth were bounded, and no output to trip the size cap.
     shell.execute("echo 'sh /tmp/f 2>/dev/null; sh /tmp/f 2>/dev/null; sh /tmp/f 2>/dev/null; sh /tmp/f 2>/dev/null' > /tmp/f");
+    // Out of the way, so that the budget is what has to stop the line.
+    shell.line_time = std::time::Duration::from_secs(60);
     let started = std::time::Instant::now();
     shell.execute("sh /tmp/f 2>/dev/null");
     assert_eq!(
@@ -104,6 +106,18 @@ fn a_script_that_fans_out_into_itself_is_stopped_by_the_dispatch_budget() {
         "root\n",
         "the next line starts with a fresh budget"
     );
+}
+
+#[test]
+fn a_line_that_is_out_of_time_dispatches_nothing_more() {
+    let mut shell = Shell::new("root", "debian");
+    shell.line_time = std::time::Duration::ZERO;
+    let out = shell.execute("whoami");
+    assert_eq!(out.stdout, "");
+    assert!(out.stderr.contains("Resource temporarily unavailable"));
+
+    shell.line_time = Shell::MAX_LINE_TIME;
+    assert_eq!(run(&mut shell, "whoami"), "root\n");
 }
 
 #[test]

@@ -108,7 +108,8 @@ pub const MAX_NESTED_COMMANDS: u32 = 16;
 // and, with its output suppressed, never trips the output-size cap. This
 // ceiling bounds the total work so such a line cannot pin a runtime worker.
 // Set well above any legitimate pipeline (e.g. `xargs -n1` over a stream, which
-// hits the 1 MiB output cap long before this).
+// hits the 1 MiB output cap long before this). How long one dispatch takes is
+// bounded separately, by `Shell::MAX_LINE_TIME`.
 pub const MAX_DISPATCHES_PER_LINE: u32 = 100_000;
 
 pub const LOGOUT: &str = "logout\n";
@@ -117,7 +118,7 @@ pub fn dispatch(shell: &mut Shell, argv: &[String]) -> CommandResult {
     if shell.nesting >= MAX_NESTED_COMMANDS {
         return CommandResult::err("-bash: fork: retry: Resource temporarily unavailable\n", 1);
     }
-    if shell.dispatch_budget == 0 {
+    if shell.dispatch_budget == 0 || shell.vfs.out_of_time() {
         return CommandResult::err("-bash: fork: retry: Resource temporarily unavailable\n", 1);
     }
     shell.dispatch_budget -= 1;

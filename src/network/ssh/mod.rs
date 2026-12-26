@@ -398,7 +398,7 @@ impl MimicHandler {
         if !trimmed.is_empty() {
             self.shell().record_history(&trimmed);
         }
-        let result = self.shell().execute(&trimmed);
+        let result = off_the_reactor(|| self.shell().execute(&trimmed));
 
         let parked = self.shell().pending.as_ref().is_some_and(|p| p.echoes());
         if !trimmed.is_empty() && !parked {
@@ -529,6 +529,10 @@ impl MimicHandler {
     fn drain_captures(&mut self) {
         let (session_id, peer) = (self.session_id, self.peer);
         let captures = std::mem::take(&mut self.shell().captures);
+        let dropped = std::mem::take(&mut self.shell().dropped_captures);
+        if dropped > 0 {
+            event::captures_dropped(session_id, peer, dropped);
+        }
         for capture in captures {
             match capture {
                 Capture::Download { tool, url, dest } => {
@@ -545,6 +549,17 @@ impl MimicHandler {
                 }
             }
         }
+    }
+}
+
+// Commands run synchronously and may take up to `Shell::MAX_LINE_TIME`. With
+// `cpus: 1.0` the runtime has a single worker, so running them on it would stop
+// the accept loop and every other session for that long.
+fn off_the_reactor<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::current().runtime_flavor() {
+        RuntimeFlavor::MultiThread => tokio::task::block_in_place(work),
+        _ => work(),
     }
 }
 

@@ -51,6 +51,19 @@ pub fn command(
     );
 }
 
+pub fn captures_dropped(session_id: u64, peer: SocketAddr, count: usize) {
+    let (src_ip, src_port) = peer_parts(peer);
+    emit!(
+        warn,
+        "captures_dropped",
+        session_id,
+        peer = %peer,
+        src_ip,
+        src_port,
+        count,
+    );
+}
+
 pub fn subsystem_request(session_id: u64, peer: SocketAddr, subsystem: &str, accepted: bool) {
     let (src_ip, src_port) = peer_parts(peer);
     let subsystem = sanitise_field(subsystem);
