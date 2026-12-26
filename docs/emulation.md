@@ -4,15 +4,16 @@ What an attacker sees after login, and where the emulation deliberately stops.
 
 ## Filesystem
 
-A Debian 12 filesystem snapshot is loaded at startup into the in-memory VFS:
+Every connection starts with its own in-memory copy of a Debian 12 filesystem
+snapshot:
 
 | Path | Content |
 |---|---|
 | `/etc/os-release` | Debian 12 Bookworm |
 | `/etc/passwd`, `/etc/group` | Realistic user/group database |
 | `/etc/hostname`, `/etc/hosts` | Tracks the configured `hostname` |
-| `/proc/cpuinfo` | Single-core Intel Xeon (fake) |
-| `/proc/meminfo` | 2 GB RAM (fake), matching `free`, `df` and `top` |
+| `/proc/cpuinfo` | An Intel Xeon or AMD EPYC with 1, 2 or 4 cores, chosen per sensor |
+| `/proc/meminfo` | 1 to 16 GB RAM, chosen per sensor and matching `free` and `top` |
 | `/proc/version`, `/proc/uptime`, `/proc/loadavg` | Realistic kernel / load |
 | `/var/log/`, `/usr/bin/`, `/home/`, `/root/` | Standard Debian layout |
 | `/tmp/` | Writable scratch space |
@@ -30,19 +31,19 @@ an empty script does nothing). An unlisted name still gets `command not found`.
 
 | Category | Commands |
 |---|---|
-| **Navigation** | `ls` (`-a`/`-A`/`-d`/`-l`/`-h`/`-1`), `cd` (`~`/`-`/`..`), `pwd` |
+| **Navigation** | `ls`/`dir` (`-a`/`-A`/`-d`/`-l`/`-h`/`-1`), `cd` (`~`/`-`/`..`), `pwd` |
 | **File ops** | `cat`, `touch`, `mkdir` (`-p`), `rm` (`-r`/`-f`), `rmdir`, `cp` (`-r`), `mv`, `chmod` (octal + symbolic), `chown`/`chgrp` (`-R`, root-only), `ln` (`-s`/`-f`), `tar` (`-c`/`-x`/`-t`/`-v`, dashless bundled flags) |
-| **Text** | `echo` (`-n`/`-e`), `printf`, `grep` (`-i`/`-v`/`-n`/`-c`/`-r`/`-q`/`-l`/`-w`/`-o`/`-s`/`-h`/`-H`/`-e`, with `-E`/`-F`/`-G`/`-P` accepted; literal substring match), `find` (`-name`/`-type`, glob `-name`), `head`/`tail` (`-n`/`-c`/`-N`), `wc` (`-l`/`-w`/`-c`), `stat` (`-c FORMAT`/`-t`), `du` (`-s`/`-h`/`-a`/`-k`/`-m`/`--max-depth`) |
+| **Text** | `echo` (`-n`/`-e`), `printf`, `grep` (`-i`/`-v`/`-n`/`-c`/`-r`/`-q`/`-l`/`-w`/`-o`/`-s`/`-h`/`-H`/`-e`, with `-E`/`-F`/`-G`/`-P` accepted; literal substring match), `find` (`-name`/`-iname` with globs, `-type`, `-maxdepth`/`-mindepth`), `head`/`tail` (`-n`/`-c`/`-N`), `wc` (`-l`/`-w`/`-c`), `stat` (`-c FORMAT`/`-t`), `du` (`-s`/`-h`/`-a`/`-k`/`-m`/`--max-depth`) |
 | **Text plumbing** | `sed` (`s///`, `d`, `p`, any delimiter, literal patterns), `cut` (`-d`/`-f`/`-c`), `tr` (`-d`/`-s`, ranges, POSIX classes), `sort` (`-r`/`-n`/`-u`), `uniq` (`-c`/`-d`/`-u`), `xargs` (`-n`), `tee` (`-a`), `rev`, `nl`, `seq`, `basename`, `dirname`, `base64` (`-d`/`-w0`), `md5sum`, `sha1sum`, `sha256sum`, `sha512sum`, `awk`/`mawk` (`-F`/`-v`/`-f`) |
 | **Accounts** | `passwd` (prompts twice, echo suppressed), `chpasswd`, `useradd`/`adduser` (`-m`/`-s`/`-u`), `userdel`/`deluser`, `groupadd`/`addgroup`, `getent` (`passwd`/`group`/`shadow`/`hosts`) |
 | **Services** | `systemctl` (`status`/`is-active`/`is-enabled`/`list-units`/`start`/`stop`/`enable`/`disable`/`daemon-reload`), `service`, `nohup`, `chattr`, `lsattr`, `sleep`, `sync`, `nologin` |
 | **Identity** | `whoami`, `id`, `groups`, `uname` (`-a`/`-s`/`-n`/`-r`/`-v`/`-m`/`-o`), `arch`, `hostname`, `nproc`, `lscpu`, `lsb_release` (`-a`/`-s`/`-i`/`-d`/`-r`/`-c`), `tty`, `date` (`+FORMAT`) |
 | **Privilege** | `sudo` (transient elevation for one command; `-i`/`-s` hand over a root shell for the session), `su` (identity switch; prompts a non-root user for a password) |
 | **Shells** | `bash`/`sh` (`-c LINE`, a script operand read from the VFS, or piped stdin), any executable script by its path (`./x.sh`), `busybox APPLET`, `scp` (local copy; remote operands fail as unreachable) |
-| **Environment** | `env`, `export`, `unset`, `clear` |
+| **Environment** | `env`/`printenv`, `export`, `unset`, `clear` |
 | **Processes** | `ps` (`aux`/`-ef`), `top` (holds the screen and repaints until `q`; `-b`/`-n` dump once), `kill`, `pkill`, `killall`, `pidof`, `pgrep` (`-l`), `free`, `uptime` |
 | **Editors** | `vi`, `nano` — read-only screen-holding stubs: show the target file (or a blank buffer), quit on `vi`'s `:q`/`:q!`/`:wq`/`:x` or `nano`'s Ctrl-X. Typed text is never inserted or saved |
-| **Networking** | `wget`, `curl`, `ping`, `netstat`, `ss`, `ip`, `nc`/`netcat` (`-l` holds the terminal until Ctrl-C) |
+| **Networking** | `wget`, `curl`, `ping`/`ping6`, `netstat`, `ss`, `ip`, `nc`/`netcat` (`-l` holds the terminal until Ctrl-C) |
 | **Interpreters** | `python3`, `perl` — invocation only; nothing is ever interpreted |
 | **Recon** | `history`, `which`, `w`, `last`, `df` (`-h`), `mount`, `crontab` (`-l`), `dmesg` (root-only, `dmesg_restrict`) |
 | **Packages** | `apt`, `apt-get`, `dpkg` (stubs — install requires root, fake package DB) |
@@ -76,8 +77,9 @@ its own, so its `cd` and variables do not reach the session, and each of its
 lines is logged as a `command` event with `source: script`.
 
 An uploaded ELF binary that is executable exits 0 without output, as a dropper
-that goes to the background would. It is never run. Other binary data fails with
-`Exec format error`, including the placeholder files `wget` and `curl` leave.
+that goes to the background would. It is never run. Other binary data that is
+started by its path (`./x`) fails with `Exec format error`, including the
+placeholder files `wget` and `curl` leave.
 
 Files live as long as the connection: what one channel uploads or writes is there
 for the next one. Working directory, environment and `su` start over with each
@@ -105,6 +107,12 @@ the shapes awk actually takes in an attack script. Anything outside that subset
 is a **syntax error with `status: 2`**, deliberately: printing nothing would make
 awk look like it ran and matched nothing, which is a worse lie than an honest
 refusal, and the non-zero status is the signal for what to implement next.
+
+**The key exchange is not identical to OpenSSH's.** The algorithm lists follow
+Debian's OpenSSH 9.2 in order, but `russh` does not implement
+`sntrup761x25519-sha512@openssh.com` and the four `umac-*` MACs. They are left
+out, so a fingerprint over the server's algorithm lists (HASSH) differs from a
+real Debian host.
 
 **Privilege escalation never fails.** A non-root `su` shows a realistic
 `Password:` prompt (suppressing echo) and the typed secret is captured as an

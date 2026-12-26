@@ -1,65 +1,59 @@
 # Contributing to MIMIC
 
 Thanks for looking. This file exists because two of the project's conventions
-are load-bearing and were previously written down nowhere a reader could see
-them: the module boundary, and the `// ponytail:` marker.
+are not obvious from the code: the module boundary, and the `// ponytail:`
+marker.
 
-## The module boundary, and why it fails the build
+## The module boundary, and why a test guards it
 
-MIMIC is a honeypot. Its safety claim *is* the product — the whole value
-proposition is that an attacker gets a convincing Debian shell while no shell
-process exists, no real path is opened, and no socket is dialled. That claim is
-worth exactly as much as its weakest enforcement.
+MIMIC lets attackers in on purpose. That is only acceptable because the shell
+they get starts no process, opens no real path and dials no socket.
 
-So it is not enforced by code review. `src/shell/`, `src/vfs/` and
-`src/commands/` may never import `std::process`, real `std::fs`, or anything
-that opens a socket. [`tests/escape_vectors.rs`](tests/escape_vectors.rs) scans
-those directories for the forbidden APIs and **fails the build** if one appears.
-
-That choice is the most interesting decision in the codebase, and the reasoning
-is worth stating explicitly:
+So `src/shell/`, `src/vfs/` and `src/commands/` may never import `std::process`,
+real `std::fs`, or anything that opens a socket. The compiler cannot enforce
+this, because any module can import `std::fs`. Instead,
+[`tests/escape_vectors.rs`](tests/escape_vectors.rs) scans the source of those
+directories for the forbidden APIs and fails `cargo test`, and with it CI, if one
+appears. The reasons for a test rather than a review rule:
 
 - **A review-time rule is a rule someone eventually merges past.** Reviewers get
   tired; a `std::fs::read` inside an otherwise reasonable 400-line diff is easy
   to miss. A failing test is not.
 - **The invariant is architectural, not local.** No single call site looks
   dangerous. The property that matters — *nothing in the emulation layers can
-  reach the host* — is only visible at the layer boundary, which is precisely
-  where a compiler or a test can see it and a reviewer cannot.
-- **It converts a promise into a fact.** The docs claim the emulation layers
-  have *zero* access to the real OS. A documented rule does not earn that word.
-  A test that refuses to build the crate does.
+  reach the host* — is only visible across all files of a layer, which a test
+  reads every time and a reviewer does not.
 
 The test matches literal substrings, which is why it also bans brace-grouped
 `std::{…}` imports outright: `use std::{fs, process};` contains neither
-`std::fs` nor `std::process` and would otherwise slip past every other entry.
+`std::fs` nor `std::process` and would otherwise slip past every other entry. It
+does not follow calls into other modules or dependencies, so a new import in the
+emulation layers still needs a look in review.
 
 **If a change genuinely needs real-OS access outside `src/network/`, stop and
 open an issue rather than adding it.** That is an architecture decision, not a
-code change. `src/network/` is the only layer permitted to do real I/O — binding
-the listener, persisting host keys, and writing the quarantine store — and it is
-deliberately small so it can be read in full.
+code change. Real I/O belongs in `src/network/` (listener, host keys, quarantine
+store), `src/logging/` (log files) and `src/config.rs` (reading the config file).
 
 ## The `// ponytail:` marker
 
 MIMIC emulates about a hundred commands. Emulating all of any of them is not the
-goal; emulating enough of them that an attacker keeps going is. So the codebase
-is full of deliberate shortcuts, and an undocumented shortcut is
-indistinguishable from a bug.
+goal; emulating enough of them that an attacker keeps going is. That takes
+shortcuts, and an undocumented shortcut looks like a bug. The main gaps are
+listed in [docs/emulation.md](docs/emulation.md#where-the-emulation-deliberately-stops).
 
-A `// ponytail:` comment marks a shortcut that is **known, bounded, and
-deliberate**. It states two things:
+In the code, a `// ponytail:` comment marks a shortcut that is **known, bounded,
+and deliberate**. It states two things:
 
 ```rust
 // ponytail: <what the ceiling actually is>, upgrade when <the trigger>
 ```
 
-For example:
+For example, in `src/commands/system/interpreter.rs`:
 
 ```rust
-// ponytail: `tar -z/-j/-J` are accepted and ignored, which is unobservable
-// here because the box has no `file` or `gzip` to check the result with.
-// Upgrade if a compression-aware command is ever added.
+// ponytail: every listed binary counts as an applet, use Debian's applet list
+// once a client is seen checking for one of the others.
 ```
 
 Two rules keep the convention honest:
@@ -67,12 +61,12 @@ Two rules keep the convention honest:
 1. **The stated ceiling must match what the code actually does.** A marker that
    understates its own limitation is worse than no marker, because it stops the
    next reader from looking.
-2. **It is for realism ceilings, not safety ones.** Security bounds are not
-   shortcuts — they are listed in
-   [SECURITY.md](SECURITY.md#every-attacker-driven-bound-in-one-place) and get
-   built in full regardless of how much code that takes. If you find yourself
-   writing `// ponytail:` above something that bounds attacker-controlled
-   memory, you are marking a bug.
+2. **It never replaces a security bound.** A marker may describe how a bounded
+   structure behaves when it is full, but the bound itself is not a shortcut.
+   Bounds are listed in
+   [SECURITY.md](SECURITY.md#every-attacker-driven-bound-in-one-place) and are
+   built in full. If you find yourself writing `// ponytail:` because attacker
+   input is *not* bounded, you are marking a bug.
 
 ## Before you open a PR
 

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Demo video recorded and embedded in `README.md` demonstrating interactive shell sessions and live JSON logging.
 
 ### Changed
+- README and docs corrected to match the code, with a complete quick start, a log excerpt and a comparison with Cowrie (#125).
 - Documentation restructured: `README.md` is now a compact landing page (pitch,
   quick start, layer overview, doc index), and the reference material moved into
   `docs/` — `architecture.md`, `emulation.md`, `configuration.md`, `logging.md`
