@@ -55,6 +55,77 @@ fn symlink_loop_terminates() {
 }
 
 #[test]
+fn a_lookup_follows_at_most_forty_symlinks_in_total() {
+    let mut fs = Vfs::new();
+    let root = fs.root();
+    fs.add_symlink(root, "here", ".");
+    assert_eq!(fs.resolve(root, &"here/".repeat(40)), Some(root));
+    assert_eq!(fs.resolve(root, &"here/".repeat(41)), None);
+}
+
+#[test]
+fn links_inside_link_targets_count_toward_the_same_limit() {
+    let mut fs = Vfs::new();
+    let root = fs.root();
+    fs.add_symlink(root, "l0", ".");
+    for level in 1..=7 {
+        let target = vec![format!("l{}", level - 1); 9].join("/");
+        fs.add_symlink(root, &format!("l{level}"), &target);
+    }
+    assert_eq!(fs.resolve(root, "l1"), Some(root));
+    assert_eq!(fs.resolve(root, "l7"), None);
+}
+
+#[test]
+fn forty_chained_symlinks_resolve_and_one_more_does_not() {
+    let mut fs = Vfs::new();
+    let root = fs.root();
+    let end = fs.add_file(root, "l0", &b"x"[..], 0o644, 0, 0);
+    for n in 1..=41 {
+        fs.add_symlink(root, &format!("l{n}"), &format!("l{}", n - 1));
+    }
+    assert_eq!(fs.resolve(root, "l40"), Some(end));
+    assert_eq!(fs.resolve(root, "l41"), None);
+}
+
+#[test]
+fn ordinary_symlinks_still_resolve() {
+    let mut fs = fixture();
+    let root = fs.root();
+    let tmp = fs.child(root, "tmp").unwrap();
+    let d = fs.child(tmp, "d").unwrap();
+    fs.add_symlink(tmp, "relative", "d/inner");
+    fs.add_symlink(d, "up", "../a");
+    assert_eq!(fs.resolve(root, "/tmp/relative"), fs.child(d, "inner"));
+    assert_eq!(fs.resolve(tmp, "d/up"), fs.child(tmp, "a"));
+
+    let debian = crate::shell::Shell::new("root", "debian").vfs;
+    let ls = debian.resolve(debian.root(), "/usr/bin/ls");
+    assert!(ls.is_some());
+    assert_eq!(debian.resolve(debian.root(), "/bin/ls"), ls);
+}
+
+#[test]
+fn a_target_longer_than_a_path_may_be_is_not_followed() {
+    let mut fs = Vfs::new();
+    let root = fs.root();
+    fs.add_symlink(root, "longest", &"/".repeat(4095));
+    fs.add_symlink(root, "longer", &"/".repeat(4096));
+    assert_eq!(fs.resolve(root, "longest"), Some(root));
+    assert_eq!(fs.resolve(root, "longer"), None);
+}
+
+#[test]
+fn a_lookup_out_of_time_follows_no_symlink() {
+    let mut fs = fixture();
+    let root = fs.root();
+    fs.add_symlink(root, "link", "/tmp/d");
+    fs.set_work_deadline(Some(Instant::now()));
+    assert_eq!(fs.resolve(root, "/link/inner"), None);
+    assert!(fs.resolve(root, "/tmp/d/inner").is_some());
+}
+
+#[test]
 fn dotdot_clamps_at_root() {
     let fs = fixture();
     let root = fs.root();

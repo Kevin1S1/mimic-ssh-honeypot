@@ -162,7 +162,7 @@ files, so this table is the place to check them. Paths are relative to `src/`:
 | VFS tree depth | 128 | `vfs/mod.rs` | Stack overflow in recursive walkers (aborts the process) |
 | VFS content | 8 MiB | `vfs/create.rs` | Upload/`cp` amplification |
 | VFS copy depth | 64 | `vfs/mutate.rs` | Deep-copy recursion |
-| Symlink resolution depth | 40 | `vfs/lookup.rs` | Symlink loops |
+| Symlinks followed per path lookup | 40 in total, each target up to 4095 bytes | `vfs/lookup.rs` | Symlink loops, lookups that cost far more than their path |
 | Heredoc body | 1 MiB | `shell/pending.rs` | Unbounded line accumulation |
 | Upload size | 8 MiB (`max_upload_bytes`) | `network/scp.rs`, `network/sftp.rs` | Single-file exhaustion |
 | SFTP handles per session | 64 | `network/sftp.rs` | Handle flood |
