@@ -2,6 +2,7 @@ use super::quarantine::QUARANTINE_SESSION_MULTIPLIER;
 use super::screen::{SCREEN_HOME, SCREEN_REFRESH};
 use super::*;
 use crate::config::AuthConfig;
+use crate::network::digest::sha256_hex;
 use crate::network::limiter::ConnectionRegistry;
 use crate::network::scp::CompletedFile;
 use crate::network::sftp;
@@ -69,6 +70,7 @@ fn scp_file(name: &str, data: Vec<u8>) -> CompletedFile {
         data,
         payload_sha256: String::new(),
         truncated: false,
+        interrupted: false,
     }
 }
 
@@ -122,8 +124,21 @@ fn sftp_quarantine_disk_writes_are_capped_per_session() {
             data,
             payload_sha256: String::new(),
             truncated: false,
+            interrupted: false,
         });
     });
+}
+
+#[test]
+fn an_scp_upload_cut_off_by_a_vanished_client_is_quarantined() {
+    let dir = TestDir::new("scp-cut-off");
+    let mut handler = test_handler(dir.path().to_path_buf(), 1024);
+    let sink = handler.scp.as_mut().expect("scp active");
+    sink.feed(b"C0755 1000 bot.elf\npartial");
+    drop(handler);
+
+    let stored = std::fs::read(dir.path().join(sha256_hex(b"partial")));
+    assert_eq!(stored.expect("quarantined"), b"partial");
 }
 
 #[test]

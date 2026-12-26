@@ -1,3 +1,4 @@
+mod banner;
 mod exec;
 mod input;
 mod quarantine;
@@ -125,8 +126,6 @@ struct MimicHandler {
 
     accepted_env: Vec<(String, String)>,
 
-    banner_logged: bool,
-
     opened_at: std::time::Instant,
 
     session_deadline: tokio::time::Instant,
@@ -174,7 +173,6 @@ impl MimicHandler {
             screen: None,
             pty_term: None,
             accepted_env: Vec::new(),
-            banner_logged: false,
             opened_at: std::time::Instant::now(),
             session_deadline: tokio::time::Instant::now()
                 + Duration::from_secs(shared.config.max_session_secs),
@@ -200,7 +198,11 @@ impl MimicHandler {
         true
     }
 
-    fn drain_sftp_uploads(&mut self) {
+    // Runs from `Drop` too: a client that vanishes sends neither EOF nor close.
+    fn drain_unfinished_uploads(&mut self) {
+        if let Some(file) = self.scp.as_mut().and_then(ScpSink::take_unfinished) {
+            self.store_upload(file);
+        }
         let Some(sftp) = self.sftp.take() else {
             return;
         };
@@ -216,7 +218,7 @@ impl MimicHandler {
 
     fn close_channel(&mut self, channel: u32) {
         if self.active_channel == Some(channel) {
-            self.drain_sftp_uploads();
+            self.drain_unfinished_uploads();
             self.active_channel = None;
             self.editor = new_line_editor();
             self.shell = None;
@@ -437,17 +439,6 @@ impl MimicHandler {
         }
     }
 
-    fn log_client_banner(&mut self, session: &Session) {
-        if self.banner_logged {
-            return;
-        }
-        self.banner_logged = true;
-        let banner = String::from_utf8_lossy(session.remote_sshid()).into_owned();
-        if !banner.is_empty() {
-            event::client_banner(self.session_id, self.peer, &banner);
-        }
-    }
-
     fn shell(&mut self) -> &mut Shell {
         if self.shell.is_none() {
             let mut shell = Shell::with_persona(
@@ -623,7 +614,6 @@ impl Handler for MimicHandler {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.log_client_banner(session);
         if self.earlier_output_drained(session) && self.try_open_channel(channel.id().number()) {
             reply.accept().await;
         } else {
@@ -646,7 +636,6 @@ impl Handler for MimicHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.pty = true;
-        self.log_client_banner(session);
 
         self.pty_term = Some(PtyRequest {
             term: sanitise_term(term),
@@ -821,11 +810,11 @@ impl Handler for MimicHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.note_peer_progress(channel, session);
-        if self.scp.take().is_some() {
+        if self.scp.is_some() {
             self.end_channel(channel, session, 0)?;
         } else if self.sftp.is_some() {
             let _ = self.shell();
-            self.drain_sftp_uploads();
+            self.drain_unfinished_uploads();
             // The client is done sending; whatever replies are still held are
             // bounded by the backlog ceiling, so hand them over before closing.
             send_if_any(session, channel, self.sftp_backlog.release(true))?;
@@ -852,7 +841,7 @@ impl Handler for MimicHandler {
 
 impl Drop for MimicHandler {
     fn drop(&mut self) {
-        self.drain_sftp_uploads();
+        self.drain_unfinished_uploads();
         let duration_secs = self.opened_at.elapsed().as_secs();
         event::connection_closed(
             self.session_id,
