@@ -175,9 +175,7 @@ files, so this table is the place to check them. Paths are relative to `src/`:
 | Quarantine size on disk | `quarantine_max_total_bytes` (default `max_upload_bytes` × 64) | `network/ssh/quarantine.rs` | Many sessions filling the disk together |
 
 Gaps in realism are not security bounds. The main ones are listed in
-[Where the emulation deliberately stops](docs/emulation.md#where-the-emulation-deliberately-stops);
-single shortcuts in the code are marked `// ponytail:`, as explained in
-[CONTRIBUTING.md](CONTRIBUTING.md).
+[Where the emulation deliberately stops](docs/emulation.md#where-the-emulation-deliberately-stops).
 
 Any change that would weaken one of these invariants must be rejected — security takes priority over realism or features.
 

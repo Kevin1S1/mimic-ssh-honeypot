@@ -1,8 +1,7 @@
 # Contributing to MIMIC
 
-Thanks for looking. This file exists because two of the project's conventions
-are not obvious from the code: the module boundary, and the `// ponytail:`
-marker.
+Thanks for looking. This file covers the one rule that is not obvious from the
+code, the module boundary, and what to check before you open a pull request.
 
 ## The module boundary, and why a test guards it
 
@@ -34,39 +33,6 @@ emulation layers still needs a look in review.
 open an issue rather than adding it.** That is an architecture decision, not a
 code change. Real I/O belongs in `src/network/` (listener, host keys, quarantine
 store), `src/logging/` (log files) and `src/config.rs` (reading the config file).
-
-## The `// ponytail:` marker
-
-MIMIC emulates about a hundred commands. Emulating all of any of them is not the
-goal; emulating enough of them that an attacker keeps going is. That takes
-shortcuts, and an undocumented shortcut looks like a bug. The main gaps are
-listed in [docs/emulation.md](docs/emulation.md#where-the-emulation-deliberately-stops).
-
-In the code, a `// ponytail:` comment marks a shortcut that is **known, bounded,
-and deliberate**. It states two things:
-
-```rust
-// ponytail: <what the ceiling actually is>, upgrade when <the trigger>
-```
-
-For example, in `src/commands/system/interpreter.rs`:
-
-```rust
-// ponytail: every listed binary counts as an applet, use Debian's applet list
-// once a client is seen checking for one of the others.
-```
-
-Two rules keep the convention honest:
-
-1. **The stated ceiling must match what the code actually does.** A marker that
-   understates its own limitation is worse than no marker, because it stops the
-   next reader from looking.
-2. **It never replaces a security bound.** A marker may describe how a bounded
-   structure behaves when it is full, but the bound itself is not a shortcut.
-   Bounds are listed in
-   [SECURITY.md](SECURITY.md#every-attacker-driven-bound-in-one-place) and are
-   built in full. If you find yourself writing `// ponytail:` because attacker
-   input is *not* bounded, you are marking a bug.
 
 ## Before you open a PR
 

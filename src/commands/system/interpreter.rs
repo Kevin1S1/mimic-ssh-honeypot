@@ -105,8 +105,7 @@ fn foreign_interpreter(text: &str) -> Option<&str> {
     (!SHELL_NAMES.contains(&program)).then_some(program)
 }
 
-// ponytail: every listed binary counts as an applet, use Debian's applet list
-// once a client is seen checking for one of the others.
+// Every listed binary counts as an applet, which is more than Debian's busybox has.
 pub fn busybox(shell: &mut Shell, args: &[String]) -> CommandResult {
     let Some(applet) = args.first().map(String::as_str) else {
         return CommandResult::ok(BUSYBOX_USAGE);
