@@ -191,6 +191,7 @@ fn dispatch_inner(shell: &mut Shell, argv: &[String]) -> CommandResult {
         "su" => CommandHandler::Mut(system::su),
         "bash" | "sh" => CommandHandler::Mut(system::shell_cmd),
         "scp" => CommandHandler::Mut(system::scp),
+        "busybox" => CommandHandler::Mut(system::busybox),
         "echo" => CommandHandler::Read(system::echo),
         "printf" => CommandHandler::Read(system::printf),
         "env" | "printenv" => CommandHandler::Read(system::env),
@@ -252,7 +253,9 @@ fn dispatch_inner(shell: &mut Shell, argv: &[String]) -> CommandResult {
         "true" => return CommandResult::ok(""),
         "false" => return CommandResult::err("", 1),
         "exit" | "logout" => {
-            let farewell = if shell.interactive { LOGOUT } else { "" };
+            // Only the login shell itself says goodbye, not a script inside it.
+            let is_login_shell = shell.interactive && shell.nesting == 1;
+            let farewell = if is_login_shell { LOGOUT } else { "" };
             if args.is_empty() {
                 return CommandResult::streams(farewell, "", shell.last_status).exiting();
             }
@@ -271,6 +274,8 @@ fn dispatch_inner(shell: &mut Shell, argv: &[String]) -> CommandResult {
             }
             return CommandResult::err(format!("-bash: {cmd}: too many arguments\n"), 1);
         }
+
+        path if path.contains('/') => return system::run_path(shell, argv),
 
         other => {
             if crate::vfs::snapshot::USR_BIN.contains(&other)

@@ -70,6 +70,102 @@ fn a_script_keeps_every_line_s_captures() {
 }
 
 #[test]
+fn a_command_can_be_named_by_its_path() {
+    let mut shell = Shell::new("root", "debian");
+    assert_eq!(run(&mut shell, "/usr/bin/whoami"), "root\n");
+    assert_eq!(run(&mut shell, "/bin/echo hi"), "hi\n");
+    assert_eq!(run(&mut shell, "cd /usr && bin/whoami; cd"), "root\n");
+
+    for (line, error, status) in [
+        (
+            "/bin/nope",
+            "-bash: /bin/nope: No such file or directory\n",
+            127,
+        ),
+        ("/tmp", "-bash: /tmp: Is a directory\n", 126),
+        (
+            "/etc/passwd",
+            "-bash: /etc/passwd: Permission denied\n",
+            126,
+        ),
+    ] {
+        let out = shell.execute(line);
+        assert_eq!((out.stderr.as_str(), out.status), (error, status));
+    }
+}
+
+#[test]
+fn a_script_runs_by_path_once_it_is_executable() {
+    let mut shell = Shell::new("root", "debian");
+    shell.execute("cd /tmp; printf '#!/bin/sh\\ncd /etc\\nX=inner\\npwd\\nexit 3\\n' > p");
+    assert_eq!(shell.execute("./p").status, 126);
+
+    let out = shell.execute("X=outer; chmod +x p; ./p");
+    assert_eq!((out.stdout.as_str(), out.status), ("/etc\n", 3));
+    assert!(!out.exit, "exit ends the script, not the session");
+    assert!(shell.captures.iter().any(
+        |c| matches!(c, crate::shell::Capture::ScriptCommand { line, .. } if line == "cd /etc")
+    ));
+    assert_eq!(run(&mut shell, "pwd; echo $X"), "/tmp\nouter\n");
+}
+
+#[test]
+fn a_binary_runs_only_as_far_as_it_can() {
+    let mut shell = Shell::new("root", "debian");
+    let tmp = shell.vfs.resolve(shell.vfs.root(), "/tmp").unwrap();
+    for (name, contents) in [("elf", &b"\x7fELF\x02\xff"[..]), ("junk", b"\xff\xfe")] {
+        shell.vfs.add_file(tmp, name, contents, 0o755, 0, 0);
+    }
+    let out = shell.execute("/tmp/elf");
+    assert_eq!((out.text.as_str(), out.status), ("", 0));
+    let out = shell.execute("/tmp/junk");
+    assert_eq!(
+        (out.text.as_str(), out.status),
+        (
+            "-bash: /tmp/junk: cannot execute binary file: Exec format error\n",
+            126
+        )
+    );
+}
+
+#[test]
+fn sh_dash_c_runs_the_whole_line() {
+    let mut shell = Shell::new("root", "debian");
+    assert_eq!(run(&mut shell, "sh -c 'echo a; echo b | tr b c'"), "a\nc\n");
+    assert_eq!(
+        run(&mut shell, "sh -c 'echo x > /tmp/f && cat /tmp/f'"),
+        "x\n"
+    );
+    assert_eq!(
+        run(&mut shell, "bash -lc 'cd /etc; pwd'; pwd"),
+        "/etc\n/root\n"
+    );
+
+    let out = shell.execute("sh -c 'exit 4'");
+    assert_eq!((out.text.as_str(), out.status, out.exit), ("", 4, false));
+}
+
+#[test]
+fn a_password_prompt_opened_by_a_script_still_waits_for_its_answer() {
+    let mut shell = Shell::new("root", "debian");
+    shell.execute("sh -c 'passwd root'");
+    assert!(shell.pending.is_some());
+}
+
+#[test]
+fn busybox_runs_applets_and_rejects_made_up_ones() {
+    let mut shell = Shell::new("root", "debian");
+    assert_eq!(run(&mut shell, "/bin/busybox echo hi"), "hi\n");
+    let out = shell.execute("/bin/busybox MIRAI");
+    assert_eq!(
+        (out.text.as_str(), out.status),
+        ("MIRAI: applet not found\n", 127)
+    );
+    assert!(run(&mut shell, "busybox").starts_with("BusyBox v1.35.0"));
+    assert!(run(&mut shell, "dpkg -l").contains("busybox"));
+}
+
+#[test]
 fn a_self_running_script_hits_the_nesting_cap() {
     let mut shell = Shell::new("root", "debian");
     shell.execute("echo 'sh /tmp/loop.sh' > /tmp/loop.sh");

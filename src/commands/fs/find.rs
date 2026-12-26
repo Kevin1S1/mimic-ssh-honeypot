@@ -1,17 +1,18 @@
 ﻿use crate::commands::CommandResult;
+use crate::shell::glob::Glob;
 use crate::shell::Shell;
 use crate::vfs::{NodeId, Vfs};
 
 pub fn find(shell: &Shell, args: &[String]) -> CommandResult {
     let mut start_path = ".";
-    let mut name_pattern: Option<&str> = None;
+    let mut name_pattern: Option<Glob> = None;
     let mut type_filter: Option<char> = None;
     let mut first_operand = true;
     let mut iter = args.iter();
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "-name" | "-iname" => name_pattern = iter.next().map(String::as_str),
+            "-name" | "-iname" => name_pattern = iter.next().map(|p| Glob::new(p)),
             "-type" => type_filter = iter.next().and_then(|s| s.chars().next()),
             "-maxdepth" | "-mindepth" => {
                 iter.next();
@@ -36,7 +37,7 @@ pub fn find(shell: &Shell, args: &[String]) -> CommandResult {
         &shell.vfs,
         root,
         start_path,
-        name_pattern,
+        name_pattern.as_ref(),
         type_filter,
         &mut out,
     );
@@ -47,7 +48,7 @@ fn find_walk(
     vfs: &Vfs,
     id: NodeId,
     path: &str,
-    name: Option<&str>,
+    name: Option<&Glob>,
     type_filter: Option<char>,
     out: &mut String,
 ) {
@@ -63,7 +64,7 @@ fn find_walk(
         Some('f') => !is_dir,
         _ => true,
     };
-    let name_ok = name.map(|p| glob_match(p, base)).unwrap_or(true);
+    let name_ok = name.is_none_or(|glob| glob.matches(base));
     if type_ok && name_ok {
         out.push_str(path);
         out.push('\n');
@@ -77,36 +78,6 @@ fn find_walk(
             }
         }
     }
-}
-
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let (p, t) = (pattern.as_bytes(), text.as_bytes());
-    let (mut pi, mut ti) = (0, 0);
-
-    let mut star: Option<usize> = None;
-    let mut resume = 0;
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            resume = ti;
-            pi += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            resume += 1;
-            ti = resume;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 #[cfg(test)]
@@ -129,22 +100,5 @@ mod tests {
         let dirs_only = run(&mut shell, "find /tmp/d -type d");
         assert!(dirs_only.contains("/tmp/d/sub"));
         assert!(!dirs_only.contains("a.txt"));
-    }
-
-    #[test]
-    fn glob_match_semantics_and_pathological_pattern() {
-        use super::glob_match;
-
-        assert!(glob_match("*.txt", "a.txt"));
-        assert!(glob_match("a?c", "abc"));
-        assert!(glob_match("*", ""));
-        assert!(glob_match("**b", "ab"));
-        assert!(!glob_match("a?c", "ac"));
-        assert!(!glob_match("*.txt", "a.txtx"));
-        assert!(glob_match("a*b*c", "axxbyyc"));
-
-        let pattern = "*a".repeat(24) + "b";
-        let text = "a".repeat(2048);
-        assert!(!glob_match(&pattern, &text));
     }
 }

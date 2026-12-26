@@ -466,46 +466,101 @@ fn word_end(s: &str, start: usize) -> usize {
     i
 }
 
+#[derive(Default)]
+pub struct Word {
+    pub text: String,
+
+    pattern: String,
+
+    is_pattern: bool,
+}
+
+impl Word {
+    /// The word as a glob pattern, quoted characters escaped, or `None` if
+    /// nothing in it is special.
+    pub fn pattern(&self) -> Option<&str> {
+        self.is_pattern.then_some(self.pattern.as_str())
+    }
+
+    fn push(&mut self, c: char) {
+        self.is_pattern |= matches!(c, '*' | '?' | '[');
+        self.text.push(c);
+        self.pattern.push(c);
+    }
+
+    fn push_quoted(&mut self, c: char) {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\' | '-' | '!' | '^') {
+            self.pattern.push('\\');
+        }
+        self.text.push(c);
+        self.pattern.push(c);
+    }
+}
+
 pub fn tokenize(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut has_token = false;
+    split_words(line)
+        .into_iter()
+        .map(|word| word.text)
+        .collect()
+}
+
+pub fn split_words(line: &str) -> Vec<Word> {
+    words(line, char::is_whitespace)
+}
+
+/// The value of an assignment: quotes removed, but never split into words.
+pub fn unquote_value(raw: &str) -> String {
+    let word = words(raw, |_| false).pop();
+    word.map(|word| word.text).unwrap_or_default()
+}
+
+fn words(line: &str, is_separator: fn(char) -> bool) -> Vec<Word> {
+    let mut words = Vec::new();
+    let mut current: Option<Word> = None;
     let mut quotes = Quotes::default();
     let mut chars = line.chars().peekable();
 
     while let Some(c) = chars.next() {
         match c {
-            '\'' | '"' if quotes.toggle(c) => has_token = true,
+            '\'' | '"' if quotes.toggle(c) => {
+                current.get_or_insert_default();
+            }
             '\\' if !quotes.single => match chars.peek() {
                 Some(&next) if !quotes.double || matches!(next, '$' | '`' | '"' | '\\') => {
-                    cur.push(next);
+                    current.get_or_insert_default().push_quoted(next);
                     chars.next();
-                    has_token = true;
                 }
-                Some(_) => {
-                    cur.push('\\');
-                    has_token = true;
-                }
+                Some(_) => current.get_or_insert_default().push_quoted('\\'),
 
                 None => {}
             },
-            c if c.is_whitespace() && !quotes.is_quoted() => {
-                if has_token {
-                    tokens.push(std::mem::take(&mut cur));
-                    has_token = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                has_token = true;
-            }
+            c if quotes.is_quoted() => current.get_or_insert_default().push_quoted(c),
+            c if is_separator(c) => words.extend(current.take()),
+            c => current.get_or_insert_default().push(c),
         }
     }
 
-    if has_token {
-        tokens.push(cur);
+    words.extend(current);
+    words
+}
+
+/// Splits leading `NAME=value` words off a command. The values are still raw.
+pub fn split_assignments(stage: &str) -> (Vec<(&str, &str)>, &str) {
+    let mut assignments = Vec::new();
+    let mut rest = stage.trim_start();
+    while let Some((name, value)) = rest[..word_end(rest, 0)].split_once('=') {
+        if !is_variable_name(name) {
+            break;
+        }
+        assignments.push((name, value));
+        rest = rest[name.len() + 1 + value.len()..].trim_start();
     }
-    tokens
+    (assignments, rest)
+}
+
+fn is_variable_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 #[cfg(test)]

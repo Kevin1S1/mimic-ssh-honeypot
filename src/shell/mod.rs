@@ -1,8 +1,10 @@
 pub mod arith;
+mod assign;
 pub mod complete;
 pub mod env;
 mod exec;
 mod expand;
+pub mod glob;
 pub mod line;
 pub mod parser;
 mod pending;
@@ -312,7 +314,19 @@ impl Shell {
 
     pub fn parse_line(&mut self, line: &str) -> Vec<String> {
         let expanded = self.expand(line);
-        parser::tokenize(&expanded)
+        let mut argv = Vec::new();
+        for word in parser::split_words(&expanded) {
+            let paths = match word.pattern() {
+                Some(pattern) => self.expand_glob(pattern),
+                None => Vec::new(),
+            };
+            if paths.is_empty() {
+                argv.push(word.text);
+            } else {
+                argv.extend(paths);
+            }
+        }
+        argv
     }
 
     pub fn switch_user(&mut self, user: &str) {
@@ -588,6 +602,15 @@ mod tests {
         let mut shell = Shell::new("root", "debian");
         assert_eq!(shell.execute("echo $((2+3*4))").text, "14\n");
         assert_eq!(shell.execute("echo $(( (2+3)*4 ))").text, "20\n");
+        assert_eq!(shell.execute("echo $((2**10))").text, "1024\n");
+        assert_eq!(
+            shell
+                .execute("echo $((2**3**2)) $((-2**2)) $((2*3**2))")
+                .text,
+            "512 4 18\n"
+        );
+        let chain = "1**".repeat(50_000);
+        assert_eq!(shell.execute(&format!("echo $(({chain}1))")).text, "1\n");
 
         assert_eq!(shell.execute("echo $((3>2))").text, "1\n");
         assert!(shell.vfs.resolve(shell.vfs.root(), "/root/2").is_none());
@@ -642,6 +665,27 @@ mod tests {
         assert_eq!(exit_too_many.status, 1);
         assert!(!exit_too_many.exit);
         assert_eq!(exit_too_many.text, "-bash: exit: too many arguments\n");
+    }
+
+    #[test]
+    fn an_unquoted_tilde_at_the_start_of_a_word_is_the_home_directory() {
+        let mut shell = Shell::new("root", "debian");
+        assert_eq!(
+            shell.parse_line(r#"echo ~ ~/x "~" '~' a~ ~b"#),
+            vec!["echo", "/root", "/root/x", "~", "~", "a~", "~b"]
+        );
+        shell.execute("echo hi > ~/f");
+        assert_eq!(shell.execute("cat /root/f").stdout, "hi\n");
+    }
+
+    #[test]
+    fn many_tildes_cannot_multiply_a_long_home() {
+        let mut shell = Shell::new("root", "debian");
+        shell.execute(&format!("export HOME={}", "h".repeat(4000)));
+        assert_eq!(shell.expand("~").len(), 4000);
+
+        let line = "~ ".repeat(10_000);
+        assert!(shell.expand(&line).len() <= commands::MAX_COMMAND_OUTPUT_BYTES + line.len());
     }
 
     #[test]

@@ -15,6 +15,11 @@ const INSTALLED: &[(&str, &str, &str)] = &[
         "Clients provided with BIND9",
     ),
     (
+        "busybox",
+        "1:1.35.0-4+b3",
+        "Tiny utilities for small and embedded systems",
+    ),
+    (
         "bzip2",
         "1.0.8-5+b1",
         "high-quality block-sorting file compressor",

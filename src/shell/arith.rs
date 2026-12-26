@@ -1,7 +1,7 @@
 use super::env::Env;
 
 const MAX_DEPTH: u32 = 32;
-const TWO_CHAR_OPS: &[&str] = &["==", "!=", "<=", ">="];
+const TWO_CHAR_OPS: &[&str] = &["==", "!=", "<=", ">=", "**"];
 const ONE_CHAR_OPS: &[&str] = &["+", "-", "*", "/", "%", "(", ")", "<", ">"];
 const COMPARISON_OPS: &[&str] = &["==", "!=", "<=", ">=", "<", ">"];
 const ADDITIVE_OPS: &[&str] = &["+", "-"];
@@ -140,9 +140,9 @@ impl Parser<'_> {
     }
 
     fn multiplicative(&mut self) -> Option<i64> {
-        let mut left = self.unary()?;
+        let mut left = self.power()?;
         while let Some(op) = self.eat_any(MULTIPLICATIVE_OPS) {
-            let right = self.unary()?;
+            let right = self.power()?;
             left = match op {
                 "*" => left.wrapping_mul(right),
 
@@ -151,6 +151,20 @@ impl Parser<'_> {
             };
         }
         Some(left)
+    }
+
+    // Right-associative, but collected in a loop for the same reason as the signs
+    // in `unary`: a long chain must not grow the call stack.
+    fn power(&mut self) -> Option<i64> {
+        let mut operands = vec![self.unary()?];
+        while self.eat("**") {
+            operands.push(self.unary()?);
+        }
+        let mut value = operands.pop()?;
+        for base in operands.into_iter().rev() {
+            value = base.wrapping_pow(u32::try_from(value).ok()?);
+        }
+        Some(value)
     }
 
     fn unary(&mut self) -> Option<i64> {

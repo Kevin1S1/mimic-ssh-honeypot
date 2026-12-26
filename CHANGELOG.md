@@ -38,6 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into shared helpers (#96, #105).
 
 ### Fixed
+- Shell basics that failed on the first commands of common droppers (#122):
+  - Commands work by path (`/bin/ls`, `/bin/busybox wget`), and an executable
+    script runs as `./x.sh`. Both were `command not found`.
+  - `sh -c 'a; b && c'` ran only the first command and passed it the rest as
+    arguments. It now runs the whole line and logs each command.
+  - A script or `sh -c` no longer changes the directory of the session, and
+    `exit` inside it no longer closes the session.
+  - Variable assignments, `~`, globs and `**` in arithmetic are supported.
+  - `busybox` answers an unknown applet with `applet not found`.
+  - `wget` and `curl` print their progress to stderr instead of stdout.
 - Files written or uploaded over one channel were gone in the next channel of
   the same connection. They now last for the whole connection
   (#118).
