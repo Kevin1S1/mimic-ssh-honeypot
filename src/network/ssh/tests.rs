@@ -42,6 +42,7 @@ fn handler_with(config: Config, global_quarantine_bytes: Arc<AtomicU64>) -> Mimi
         config: Arc::new(config),
         persona: Arc::new(crate::persona::Persona::sample()),
         global_quarantine_bytes,
+        logins: Arc::default(),
     };
     let local = "127.0.0.1:2222".parse().unwrap();
     let mut handler = MimicHandler::new(&shared, 1, peer, local, guard);
@@ -277,7 +278,6 @@ fn accept_after_grants_on_the_nth_attempt() {
 
     let mut decisions = Vec::new();
     for _ in 0..3 {
-        handler.auth_attempts += 1;
         decisions.push(handler.decide_auth("root", "hunter2"));
     }
     assert_eq!(decisions, vec![false, true, true]);
@@ -327,11 +327,7 @@ async fn honeypot_with(tag: &str, max_session_secs: u64) -> (ClientHandle, TestD
     honeypot_for(tag, max_session_secs, russh::client::Config::default()).await
 }
 
-async fn honeypot_for(
-    tag: &str,
-    max_session_secs: u64,
-    client_config: russh::client::Config,
-) -> (ClientHandle, TestDir) {
+async fn listening_honeypot(tag: &str, max_session_secs: u64) -> (u16, TestDir) {
     let dir = TestDir::new(tag);
     let probe = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -352,9 +348,12 @@ async fn honeypot_for(
     tokio::spawn(async move {
         let _ = serve(Arc::new(config)).await;
     });
+    (port, dir)
+}
 
+async fn connect(port: u16, client_config: russh::client::Config) -> ClientHandle {
     let client_config = Arc::new(client_config);
-    let mut handle = loop {
+    loop {
         match russh::client::connect(Arc::clone(&client_config), ("127.0.0.1", port), TestClient)
             .await
         {
@@ -362,7 +361,16 @@ async fn honeypot_for(
 
             Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
         }
-    };
+    }
+}
+
+async fn honeypot_for(
+    tag: &str,
+    max_session_secs: u64,
+    client_config: russh::client::Config,
+) -> (ClientHandle, TestDir) {
+    let (port, dir) = listening_honeypot(tag, max_session_secs).await;
+    let mut handle = connect(port, client_config).await;
     assert!(handle
         .authenticate_password("root", "hunter2")
         .await
@@ -461,6 +469,40 @@ async fn drain_streams(channel: &mut ClientChannel) -> (Vec<u8>, Vec<u8>, Option
     .await
     .expect("server closed the session");
     (seen, errs, status)
+}
+
+#[tokio::test]
+async fn a_file_left_by_one_channel_is_there_for_the_next() {
+    let (handle, mut first, _dir) =
+        exec_session("vfs-kept", b"echo payload > /tmp/p; cd /tmp", false).await;
+    drain_until_closed(&mut first).await;
+
+    let mut second = open_channel(&handle).await;
+    second.exec(true, "pwd; cat /tmp/p").await.expect("exec");
+    let (out, status) = drain_until_closed(&mut second).await;
+    assert_eq!(String::from_utf8_lossy(&out), "/root\npayload\n");
+    assert_eq!(status, Some(0));
+}
+
+#[tokio::test]
+async fn an_offered_key_is_rejected_and_both_methods_stay_available() {
+    use russh::client::AuthResult;
+    use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg};
+
+    let (port, _dir) = listening_honeypot("key-offer", 1800).await;
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
+    let result = connect(port, russh::client::Config::default())
+        .await
+        .authenticate_publickey("root", PrivateKeyWithHashAlg::new(Arc::new(key), None))
+        .await
+        .expect("auth request");
+    let AuthResult::Failure {
+        remaining_methods, ..
+    } = result
+    else {
+        panic!("an unknown key must not log in");
+    };
+    assert_eq!(remaining_methods, offered_methods());
 }
 
 #[tokio::test]

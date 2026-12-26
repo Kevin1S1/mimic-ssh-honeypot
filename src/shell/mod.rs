@@ -161,7 +161,11 @@ impl Shell {
     }
 
     pub fn with_persona(username: &str, hostname: &str, persona: Persona) -> Self {
-        let mut vfs = snapshot::build(hostname, &persona);
+        let vfs = snapshot::build(hostname, &persona);
+        Self::with_vfs(username, hostname, persona, vfs)
+    }
+
+    pub fn with_vfs(username: &str, hostname: &str, persona: Persona, mut vfs: Vfs) -> Self {
         let account = Account::named(username);
         let home = account.ensure_home(&mut vfs);
         let env = Env::login(account.name, &account.home, hostname);
