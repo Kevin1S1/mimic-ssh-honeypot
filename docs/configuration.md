@@ -1,7 +1,11 @@
 # Configuration
 
-All settings are optional — MIMIC runs with safe defaults if no config file is
-provided. Pass the config path as the first argument:
+All settings are optional, and MIMIC also starts without a config file. The
+built-in defaults differ from the shipped file in three ways: every password is
+accepted (`accept_all`), `host_keys` and `quarantine` are created in the current
+directory instead of under `/data`, and no log files are written.
+
+Pass the config path as the first argument:
 
 ```bash
 mimic /path/to/mimic.toml
@@ -33,14 +37,15 @@ max_session_secs   = 1800       # absolute per-session lifetime cap
 # Capture
 quarantine_dir     = "/data/quarantine" # SCP/SFTP uploads land here (SHA-256 named)
 max_upload_bytes   = 8388608            # truncate stored files at 8 MiB
+# quarantine_max_total_bytes = 536870912 # all uploads together; default: max_upload_bytes × 64
 host_key_dir       = "/data/host_keys"  # persisted Ed25519, RSA + ECDSA keys
 
 [logging]
 # Events always go to stdout. When `dir` is set they are additionally written to
 # a daily-rotated file there, for log shippers and manual reads.
-dir            = "/data/logs"
-# retention_days = 30           # omit to keep logs forever
-# max_total_bytes = 2147483648  # stop writing files past 2 GiB; omit for no limit
+dir             = "/data/logs"
+retention_days  = 30            # omit to keep logs forever
+max_total_bytes = 2147483648    # stop writing files past 2 GiB; omit for no limit
 
 [auth]
 # accept_all   – every password succeeds immediately (maximum interaction)

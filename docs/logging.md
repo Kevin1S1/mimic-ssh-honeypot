@@ -5,20 +5,20 @@ Set a log directory to additionally write the same lines to a daily-rotated file
 
 ```toml
 [logging]
-dir            = "/data/logs"   # writes mimic.YYYY-MM-DD.jsonl here
-# retention_days = 30           # optional; omit to keep logs forever
-# max_total_bytes = 2147483648  # optional; omit for no size limit
+dir             = "/data/logs"  # writes mimic.YYYY-MM-DD.jsonl here
+retention_days  = 30            # optional; omit to keep logs forever
+max_total_bytes = 2147483648    # optional; omit for no size limit
 ```
 
 - Files are named `mimic.<date>.jsonl` and rotate once per day, so a shipper can
   tail `${dir}/mimic.*.jsonl`.
-- **Logs are never deleted by default.** Set `retention_days = N` to delete
-  rotated files older than `N` days. Pruning runs at startup, hourly thereafter,
-  and again whenever the appender rotates, so the window holds across restarts
-  and downtime rather than only while the sensor runs every day. Only this
-  appender's own `mimic.<date>.jsonl` files are ever removed, so pointing `dir`
-  at a directory holding other data is safe. Removals are logged as
-  `log_retention_pruned`.
+- **Without `retention_days`, logs are never deleted.** With `retention_days = N`,
+  rotated files older than `N` days are deleted; the shipped config sets 30.
+  Pruning runs at startup, hourly thereafter, and again whenever the appender
+  rotates, so the window holds across restarts and downtime rather than only
+  while the sensor runs every day. Only this appender's own
+  `mimic.<date>.jsonl` files are ever removed, so pointing `dir` at a directory
+  holding other data is safe. Removals are logged as `log_retention_pruned`.
 - `max_total_bytes` caps the size of all log files together. Past it, new
   records go to stdout only until retention (or you) frees space, and
   `log_file_cap` is logged. Old files are never deleted to make room, so a flood
@@ -106,7 +106,8 @@ are the background radiation, and raising them would drown the two that matter.
 The remaining `WARN`s (`accept_error`, `captures_dropped`, `log_file_cap`,
 `quarantine_session_cap`, `quarantine_global_cap`, `quarantine_error`) are the
 sensor itself degrading. So `level=WARN` alone is a usable alert filter with no
-lookup table.
+lookup table. Two more `WARN` records, `host_key_skip` and `signal_handler_error`,
+report a problem with the host. They do not carry the shared envelope.
 
 | `event` | Level | Session-scoped | What it means |
 |---|---|---|---|
