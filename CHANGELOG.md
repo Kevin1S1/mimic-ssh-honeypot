@@ -108,6 +108,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now binds its writable `StateDirectory` onto `/data` (#106).
 
 ### Security
+- `russh` updated to 0.67.1, which fixes several denial-of-service bugs (#126).
+  Clients can no longer request repeated key exchanges before they log in
+  (GHSA-h769-3ghw-f874), and Diffie-Hellman exchanges cost far less CPU
+  (GHSA-p6g7-g6hw-gpm6). Memory held for channel opens during a re-key is now
+  bounded (GHSA-hh72-x7wx-rm77).
 - One submitted line can no longer stall the sensor or exhaust its memory and
   disk (#116):
   - A line is cut off after 2 s of run time. The dispatch budget counted
