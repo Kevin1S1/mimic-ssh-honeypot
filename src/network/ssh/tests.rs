@@ -1213,16 +1213,14 @@ async fn the_newly_advertised_algorithms_actually_negotiate() {
     use russh::keys::{Algorithm, EcdsaCurve};
     use std::borrow::Cow;
 
-    let client_config = russh::client::Config {
-        preferred: russh::Preferred {
-            kex: Cow::Borrowed(&[russh::kex::DH_GEX_SHA256]),
-            key: Cow::Owned(vec![Algorithm::Ecdsa {
-                curve: EcdsaCurve::NistP256,
-            }]),
-            cipher: Cow::Borrowed(&[russh::cipher::AES_128_GCM]),
-            ..russh::Preferred::DEFAULT
-        },
-        ..russh::client::Config::default()
+    let mut client_config = russh::client::Config::default();
+    client_config.preferred = russh::Preferred {
+        kex: Cow::Borrowed(&[russh::kex::DH_GEX_SHA256]),
+        key: Cow::Owned(vec![Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        }]),
+        cipher: Cow::Borrowed(&[russh::cipher::AES_128_GCM]),
+        ..russh::Preferred::DEFAULT
     };
     let (handle, _dir) = honeypot_for("new-algos", 1800, client_config).await;
     let mut channel = open_channel(&handle).await;

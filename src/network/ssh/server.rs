@@ -187,20 +187,17 @@ pub(super) fn server_config(
     config: &Config,
     host_keys: Vec<russh::keys::PrivateKey>,
 ) -> ServerConfig {
-    ServerConfig {
-        server_id: russh::SshId::Standard(std::borrow::Cow::Owned(config.server_id.clone())),
-        methods: offered_methods(),
-
-        preferred: debian_openssh_preferred(),
-        auth_rejection_time: Duration::from_secs(2),
-
-        auth_rejection_time_initial: Some(Duration::from_secs(0)),
-
-        max_auth_attempts: crate::config::MAX_AUTH_ATTEMPTS as usize,
-        inactivity_timeout: Some(Duration::from_secs(config.idle_timeout_secs)),
-        keys: host_keys,
-        ..Default::default()
-    }
+    let mut server_config = ServerConfig::default();
+    server_config.server_id =
+        russh::SshId::Standard(std::borrow::Cow::Owned(config.server_id.clone()));
+    server_config.methods = offered_methods();
+    server_config.preferred = debian_openssh_preferred();
+    server_config.auth_rejection_time = Duration::from_secs(2);
+    server_config.auth_rejection_time_initial = Some(Duration::from_secs(0));
+    server_config.max_auth_attempts = crate::config::MAX_AUTH_ATTEMPTS as usize;
+    server_config.inactivity_timeout = Some(Duration::from_secs(config.idle_timeout_secs));
+    server_config.keys = host_keys;
+    server_config
 }
 
 pub(super) fn host_key_files(keys: &[russh::keys::PrivateKey]) -> Vec<(String, String)> {
