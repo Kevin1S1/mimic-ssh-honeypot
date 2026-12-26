@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/etc/ssh/ssh_host_ecdsa_key.pub`. Existing sensors create it on their next
   start; their Ed25519/RSA fingerprints and their persona (machine-id, MAC,
   addresses, hardware) are unchanged.
+- `auth.mode = "accept_after"` counts passwords per source address instead of per
+  connection, and a login that was accepted once keeps working. Bots that try
+  one password per connection never got in with the reference config (#118).
 - The reference config (`deploy/mimic.toml`) sets `retention_days = 30`. It
   shipped without retention, so logs grew until the disk was full (#106).
 - Internal clean-code refactor with no intended behavior change: source comments
@@ -35,6 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into shared helpers (#96, #105).
 
 ### Fixed
+- Files written or uploaded over one channel were gone in the next channel of
+  the same connection. They now last for the whole connection
+  (#118).
+- Any offered public key was answered with "Server accepts key" and rejected
+  only after the signature, and from then on just `password` was offered. Keys
+  are now rejected when offered, and every rejection names
+  `publickey,password`, as sshd does (#118).
 - Gaps in what a session leaves behind as evidence (#117):
   - An SCP upload cut off by a disconnect or timeout was lost without a trace.
     The part that arrived is now quarantined and logged, as SFTP already did.

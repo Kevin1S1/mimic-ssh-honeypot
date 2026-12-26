@@ -1,6 +1,7 @@
 mod banner;
 mod exec;
 mod input;
+mod logins;
 mod quarantine;
 mod screen;
 mod server;
@@ -9,9 +10,10 @@ mod terminal;
 pub use server::serve;
 
 use input::{OutputBacklog, OutputMeter};
+use logins::LoginMemory;
 use quarantine::QuarantineStore;
 use screen::ScreenHold;
-use server::SharedState;
+use server::{offered_methods, SharedState};
 use terminal::{
     format_columns, is_locale_variable, sanitise_env_value, sanitise_term, terminal_dimension,
     PtyRequest, DEFAULT_COLS, DEFAULT_ROWS, MAX_ACCEPTED_ENV,
@@ -26,9 +28,10 @@ use crate::network::sftp::SftpSession;
 use crate::shell::complete::{self, Completion};
 use crate::shell::line::LineEditor;
 use crate::shell::{Capture, Output, Shell};
+use crate::vfs::Vfs;
 
-use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
-use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet};
+use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, PublicKeyOffer, Session};
+use russh::{Channel, ChannelId, ChannelOpenFailure};
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,7 +94,7 @@ struct MimicHandler {
     local: SocketAddr,
 
     pty: bool,
-    auth_attempts: u32,
+    logins: Arc<LoginMemory>,
 
     authenticated: Arc<AtomicBool>,
     username: String,
@@ -101,6 +104,10 @@ struct MimicHandler {
     shell_started: bool,
 
     shell: Option<Shell>,
+
+    // Left behind by the last channel. Uploading over one channel and running
+    // the file over the next is how most droppers work.
+    vfs: Option<Vfs>,
 
     active_channel: Option<u32>,
 
@@ -152,12 +159,13 @@ impl MimicHandler {
             peer,
             local,
             pty: false,
-            auth_attempts: 0,
+            logins: Arc::clone(&shared.logins),
             authenticated: Arc::new(AtomicBool::new(false)),
             username: String::new(),
             editor: new_line_editor(),
             shell_started: false,
             shell: None,
+            vfs: None,
             active_channel: None,
             scp: None,
             sftp: None,
@@ -221,7 +229,9 @@ impl MimicHandler {
             self.drain_unfinished_uploads();
             self.active_channel = None;
             self.editor = new_line_editor();
-            self.shell = None;
+            if let Some(shell) = self.shell.take() {
+                self.vfs = Some(shell.vfs);
+            }
             self.scp = None;
             self.sftp = None;
             self.sftp_backlog = OutputBacklog::default();
@@ -429,7 +439,12 @@ impl MimicHandler {
         match self.config.auth.mode {
             AuthMode::AcceptAll => true,
             AuthMode::RejectAll => false,
-            AuthMode::AcceptAfter => self.auth_attempts >= self.config.auth.accept_after,
+            AuthMode::AcceptAfter => self.logins.accepts(
+                self.peer.ip(),
+                user,
+                password,
+                self.config.auth.accept_after,
+            ),
             AuthMode::Credentials => self
                 .config
                 .auth
@@ -441,11 +456,12 @@ impl MimicHandler {
 
     fn shell(&mut self) -> &mut Shell {
         if self.shell.is_none() {
-            let mut shell = Shell::with_persona(
-                &self.username,
-                &self.config.hostname,
-                (*self.persona).clone(),
-            );
+            let persona = (*self.persona).clone();
+            let (user, hostname) = (&self.username, &self.config.hostname);
+            let mut shell = match self.vfs.take() {
+                Some(vfs) => Shell::with_vfs(user, hostname, persona, vfs),
+                None => Shell::with_persona(user, hostname, persona),
+            };
             shell.pid = self.persona.shell_pid(self.session_id);
             for (key, value) in self.connection_env() {
                 shell.env.set(&key, &value);
@@ -577,7 +593,6 @@ impl Handler for MimicHandler {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        self.auth_attempts += 1;
         let accepted = self.decide_auth(user, password);
 
         event::auth_attempt(
@@ -598,18 +613,19 @@ impl Handler for MimicHandler {
         } else {
             jitter_for(0).await;
 
-            Ok(reject_but_offer_password())
+            Ok(rejected())
         }
     }
 
-    async fn auth_publickey(
+    // Rejecting the offer matches sshd, which answers an unknown key right away.
+    // Rejecting only the signature would first tell the client that its key is
+    // accepted, for any key at all.
+    async fn auth_publickey_offered(
         &mut self,
         user: &str,
-        key: russh::server::VerifiedPublicKey<'_>,
+        offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        self.auth_attempts += 1;
-
-        let fingerprint = key.public_key.fingerprint(Default::default()).to_string();
+        let fingerprint = offer.public_key.fingerprint(Default::default()).to_string();
         event::auth_attempt(
             self.session_id,
             self.peer,
@@ -620,7 +636,7 @@ impl Handler for MimicHandler {
             false,
         );
 
-        Ok(reject_but_offer_password())
+        Ok(rejected())
     }
 
     async fn channel_open_session(
@@ -867,11 +883,9 @@ impl Drop for MimicHandler {
     }
 }
 
-fn reject_but_offer_password() -> Auth {
-    let mut proceed_with_methods = MethodSet::empty();
-    proceed_with_methods.push(MethodKind::Password);
+fn rejected() -> Auth {
     Auth::Reject {
-        proceed_with_methods: Some(proceed_with_methods),
+        proceed_with_methods: Some(offered_methods()),
         partial_success: false,
     }
 }

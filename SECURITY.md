@@ -116,7 +116,7 @@ Everything an attacker sends crosses a single trust boundary into the **network 
 3. **No real filesystem or network access** in `src/shell`, `src/vfs`, `src/commands` (test-enforced).
 4. **Every attacker-controlled allocation is bounded** (connections, sessions, VFS nodes and content bytes, env, command length, history, upload size, per-command output).
 5. **Real disk writes are confined** to host keys and the content-addressed, non-executable quarantine store.
-6. **One session cannot affect another** or the listener (task isolation + RAII connection slots + unwinding release builds).
+6. **One session cannot affect another** or the listener (task isolation + RAII connection slots + unwinding release builds). The only state sessions share on purpose is which logins `accept_after` has granted; files, history and environment never carry over.
 7. **The VFS arena stays acyclic and every walk over it terminates** — no emulated command may construct state that makes path rendering or a recursive walk run forever.
 8. **Ephemeral state does not persist across daily resets** — quarantine data, VFS modifications, and session artifacts are wiped daily; only host keys survive to maintain fingerprint stability.
 
@@ -133,6 +133,7 @@ the one gap that did exist (the SFTP request path) hard to notice. They are:
 | Active channels per connection | 1 | `network/ssh.rs` | Channel flood past the limiter |
 | Auth attempts per connection | 6 (`max_auth_attempts`) | `network/ssh.rs` | Password spraying on one socket |
 | Session lifetime | `max_session_secs` | `network/ssh.rs` watchdog | Indefinite resource hold |
+| Logins remembered for `accept_after` | 4,096 entries per table, hashed | `network/ssh/logins.rs` | Memory growth from many sources or credentials |
 | Login grace time | 120 s | `network/ssh.rs` watchdog | Unauthenticated slot exhaustion |
 | Command line (interactive and exec) | 4096 bytes | `network/ssh.rs`, `shell/line.rs` | Parser/log bloat |
 | Time one line may run | 2 s | `shell/mod.rs`, `vfs/mod.rs` | CPU burn that dispatch and output caps do not see |

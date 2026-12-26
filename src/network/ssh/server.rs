@@ -1,4 +1,5 @@
 use super::banner::BannerTap;
+use super::logins::LoginMemory;
 use super::quarantine::measure_dir_size;
 use super::MimicHandler;
 use crate::config::Config;
@@ -34,6 +35,7 @@ pub async fn serve(config: Arc<Config>) -> Result<()> {
         config: Arc::clone(&config),
         persona,
         global_quarantine_bytes: Arc::new(AtomicU64::new(initial_quarantine_bytes)),
+        logins: Arc::default(),
     };
 
     let listener = TcpListener::bind((config.listen_addr, config.port))
@@ -97,6 +99,7 @@ pub(super) struct SharedState {
     pub(super) config: Arc<Config>,
     pub(super) persona: Arc<crate::persona::Persona>,
     pub(super) global_quarantine_bytes: Arc<AtomicU64>,
+    pub(super) logins: Arc<LoginMemory>,
 }
 
 #[derive(Clone, Copy)]
@@ -172,17 +175,21 @@ pub(super) async fn enforce_deadlines(
         .await;
 }
 
+// sshd names the same methods, in this order, in every rejection.
+pub(super) fn offered_methods() -> MethodSet {
+    let mut methods = MethodSet::empty();
+    methods.push(MethodKind::PublicKey);
+    methods.push(MethodKind::Password);
+    methods
+}
+
 pub(super) fn server_config(
     config: &Config,
     host_keys: Vec<russh::keys::PrivateKey>,
 ) -> ServerConfig {
-    let mut methods = MethodSet::empty();
-    methods.push(MethodKind::Password);
-    methods.push(MethodKind::PublicKey);
-
     ServerConfig {
         server_id: russh::SshId::Standard(std::borrow::Cow::Owned(config.server_id.clone())),
-        methods,
+        methods: offered_methods(),
 
         preferred: debian_openssh_preferred(),
         auth_rejection_time: Duration::from_secs(2),

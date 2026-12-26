@@ -69,6 +69,11 @@ Directory listings honour Unix read permissions, so an unprivileged user running
 `ls /root` gets `Permission denied` just like a real box — and so does
 `cd /root`, which needs the directory's search bit.
 
+Files live as long as the connection: what one channel uploads or writes is there
+for the next one. Working directory, environment and `su` start over with each
+channel, as they do on a real host. A new connection starts from the original
+snapshot.
+
 ## Where the emulation deliberately stops
 
 **The interpreters run nothing.** `python3 -c` and `perl -e` are emulated at the

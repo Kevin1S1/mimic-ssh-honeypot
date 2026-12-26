@@ -106,7 +106,7 @@ impl ConnectionRegistry {
 /// An IPv4 peer reaching a dual-stack listener arrives as `::ffff:a.b.c.d`.
 /// Those are unwrapped first: they all sit in one /64, so masking them would
 /// put every IPv4 client under a single shared cap.
-fn per_source_key(ip: IpAddr) -> IpAddr {
+pub(super) fn per_source_key(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => {
             let mut octets = v6.octets();
