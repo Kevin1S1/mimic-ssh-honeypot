@@ -16,6 +16,5 @@
 - [ ] `CHANGELOG.md` entry added under `## [Unreleased]` (standard Keep a
       Changelog categories only; security-relevant fixes go under `Security`
       even if they'd also fit `Fixed`).
-- [ ] No AI-attribution trailers in the commit messages or this description.
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md) for the reasoning behind these.
