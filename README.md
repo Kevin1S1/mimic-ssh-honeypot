@@ -89,40 +89,30 @@ key exchange lacks a few algorithms that OpenSSH offers.
 [Where the emulation stops](docs/emulation.md#where-the-emulation-deliberately-stops)
 lists the main gaps.
 
-## Compared with Cowrie
-
-[Cowrie](https://github.com/cowrie/cowrie) is older, covers more ground and
-is the better choice for many deployments. As of December 2026:
-
-| | MIMIC | Cowrie |
-|---|---|---|
-| Protocols | SSH | SSH and Telnet |
-| What the attacker gets | Emulated shell | Emulated shell, a proxy to real machines or VMs, or an experimental LLM backend |
-| `wget` / `curl` | Records the URL and fetches nothing | Fetches the file and keeps it for analysis |
-| `for`, `while`, `if`, `case` | Not supported | Supported |
-| Session replay | No, events only | Yes, with `playlog` |
-| Log output | JSON on stdout and in files | JSON, plus output plugins for Splunk, Elasticsearch, MISP, VirusTotal and others |
-| Written in | Rust, one binary | Python 3.11+ |
-
-Choose Cowrie if you want malware samples from download links, Telnet, replay or
-a real system behind the honeypot. MIMIC suits you if the sensor must never open
-outbound connections for an attacker, or if you prefer a single binary whose
-limits are listed in one place.
-
 ## How it works
 
-```
- 1. Network layer         src/network/       TCP listener, connection limits
- 2. SSH engine            src/network/ssh/   key exchange, login, PTY/exec/SCP/SFTP
- ───────────── attacker input is handled in memory from here on ─────────────
- 3. Shell emulator        src/shell/         line editing, pipes, variables, quoting
- 4. Virtual filesystem    src/vfs/           in-memory tree, symlinks, /proc
- 5. Commands              src/commands/      about 100 commands
+```mermaid
+flowchart LR
+    attacker([Attacker]) <-->|SSH| network
+
+    network["<b>SSH layer</b><br/>src/network"]
+    network -->|events| log[("JSON log")]
+    network -->|uploads| uploads[("Quarantine")]
+    network <-->|input, output| shell
+
+    subgraph memory ["Emulated in memory, no access to the real system"]
+        shell["<b>Shell</b><br/>src/shell"] <--> commands["<b>Commands</b><br/>src/commands"]
+        commands <--> vfs["<b>Filesystem</b><br/>src/vfs"]
+    end
 ```
 
-Layers 3 to 5 do no real I/O. The network layer binds the port and stores host
-keys and uploads. Outside these layers, `src/config.rs` reads the config file and
-`src/logging/` writes the log. See [Architecture](docs/architecture.md).
+What an attacker types goes from the SSH layer into an emulated shell. The shell
+calls an emulated command, which reads and changes a filesystem that exists only
+in memory. The output goes back to the attacker.
+
+Every connection starts with a fresh copy of the filesystem. Of a session, only
+the log and the captured uploads remain on the host.
+[Architecture](docs/architecture.md) describes the layers in detail.
 
 ## Documentation
 
@@ -134,7 +124,7 @@ keys and uploads. Outside these layers, `src/config.rs` reads the config file an
 | [Logging & SIEM](docs/logging.md) | Event catalogue, `jq` triage recipes, Splunk and Elastic/ECS ingestion |
 | [Deployment](docs/deployment.md) | Docker, source builds, systemd, daily reset |
 | [SECURITY.md](SECURITY.md) | Threat model, attack-surface matrix, vulnerability reporting |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Module-boundary rule, `// ponytail:` markers, local checks |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Module-boundary rule, local checks |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 
 ## Contributing
@@ -147,9 +137,9 @@ cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the two conventions that are
-specific to this repo: the module boundary that a test enforces, and the
-`// ponytail:` marker for deliberate shortcuts.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains the one rule that is specific to this
+repo: the emulated shell, filesystem and commands never touch the real system,
+and a test checks that.
 
 ## Disclaimer
 

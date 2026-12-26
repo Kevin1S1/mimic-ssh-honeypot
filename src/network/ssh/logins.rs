@@ -52,8 +52,7 @@ impl LoginMemory {
     }
 }
 
-// ponytail: evicts an arbitrary entry, upgrade to oldest-first when sensors see
-// more than `MAX_REMEMBERED` sources between two daily resets.
+// Evicts an arbitrary entry when full, not the oldest.
 fn insert_bounded<K: Copy + Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
     if map.len() >= MAX_REMEMBERED && !map.contains_key(&key) {
         if let Some(evicted) = map.keys().next().copied() {
