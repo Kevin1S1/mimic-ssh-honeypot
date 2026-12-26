@@ -98,6 +98,7 @@ impl Shell {
                 }
                 '~' if words && !in_single && !in_double && stands_for_home(line, i) => {
                     let home = self.env.get("HOME").unwrap_or("~").to_string();
+                    let home = self.spend_substitution_budget(home);
                     push_value(&mut out, &home, in_double);
                 }
                 '$' if !in_single => match self.parameter(&mut chars) {

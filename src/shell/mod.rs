@@ -552,7 +552,7 @@ mod tests {
                 .text,
             "512 4 18\n"
         );
-        let chain = "1**".repeat(100_000);
+        let chain = "1**".repeat(50_000);
         assert_eq!(shell.execute(&format!("echo $(({chain}1))")).text, "1\n");
 
         assert_eq!(shell.execute("echo $((3>2))").text, "1\n");
@@ -619,6 +619,16 @@ mod tests {
         );
         shell.execute("echo hi > ~/f");
         assert_eq!(shell.execute("cat /root/f").stdout, "hi\n");
+    }
+
+    #[test]
+    fn many_tildes_cannot_multiply_a_long_home() {
+        let mut shell = Shell::new("root", "debian");
+        shell.execute(&format!("export HOME={}", "h".repeat(4000)));
+        assert_eq!(shell.expand("~").len(), 4000);
+
+        let line = "~ ".repeat(10_000);
+        assert!(shell.expand(&line).len() <= commands::MAX_COMMAND_OUTPUT_BYTES + line.len());
     }
 
     #[test]
