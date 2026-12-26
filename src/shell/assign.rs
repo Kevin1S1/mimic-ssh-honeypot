@@ -5,8 +5,7 @@ use super::{parser, Shell};
 const OUT_OF_TIME_STATUS: i32 = 1;
 
 impl Shell {
-    // ponytail: every variable shows up in `env`, track exported names once a
-    // client is seen checking for that.
+    // Unlike in bash, every variable is exported and shows up in `env`.
     pub(super) fn assign(&mut self, assignments: &[(&str, &str)]) -> i32 {
         let mut status = 0;
         for (name, raw) in assignments {
