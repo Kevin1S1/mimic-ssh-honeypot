@@ -4,11 +4,24 @@ use crate::commands::{self, CommandResult};
 
 const SYNTAX_ERROR_STATUS: i32 = 2;
 const REDIRECT_FAILURE_STATUS: i32 = 1;
+const REFUSED_STATUS: i32 = 1;
 const EMPTY_SEGMENT_ERROR: &str = "-bash: syntax error near unexpected token `&&'\n";
+
+// Lines typed or sent by exec are far shorter; a line of a script file is
+// bounded only by the file. Parsing happens between two deadline checks, so its
+// cost is limited up front.
+const MAX_LINE_BYTES: usize = 256 * 1024;
+const MAX_SUBSTITUTION_SCAN_BYTES: usize = 16 * 1024 * 1024;
 
 impl Shell {
     pub fn execute(&mut self, line: &str) -> Output {
         self.captures.clear();
+
+        if line.len() > MAX_LINE_BYTES || parser::scans_more_than(MAX_SUBSTITUTION_SCAN_BYTES, line)
+        {
+            self.last_status = REFUSED_STATUS;
+            return Output::written("", commands::FORK_REFUSED, REFUSED_STATUS);
+        }
 
         if self.nesting == 0 {
             if self.park_heredoc(line) {

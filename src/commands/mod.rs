@@ -114,12 +114,14 @@ pub const MAX_DISPATCHES_PER_LINE: u32 = 100_000;
 
 pub const LOGOUT: &str = "logout\n";
 
+pub const FORK_REFUSED: &str = "-bash: fork: retry: Resource temporarily unavailable\n";
+
 pub fn dispatch(shell: &mut Shell, argv: &[String]) -> CommandResult {
     if shell.nesting >= MAX_NESTED_COMMANDS {
-        return CommandResult::err("-bash: fork: retry: Resource temporarily unavailable\n", 1);
+        return CommandResult::err(FORK_REFUSED, 1);
     }
     if shell.dispatch_budget == 0 || shell.vfs.out_of_time() {
-        return CommandResult::err("-bash: fork: retry: Resource temporarily unavailable\n", 1);
+        return CommandResult::err(FORK_REFUSED, 1);
     }
     shell.dispatch_budget -= 1;
     shell.nesting += 1;

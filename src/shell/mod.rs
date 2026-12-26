@@ -1126,4 +1126,98 @@ mod tests {
         assert_eq!(shell.history.len(), Shell::MAX_HISTORY);
         assert_eq!(shell.history.last().unwrap(), "cmd1049");
     }
+
+    fn drop_script(shell: &mut Shell, name: &str, body: String) {
+        let cwd = shell.cwd;
+        shell.vfs.add_file(cwd, name, body, 0o755, 0, 0);
+    }
+
+    #[test]
+    fn a_script_line_too_costly_to_parse_is_refused_but_logged() {
+        let mut shell = Shell::new("root", "debian");
+        // Out of the way: the refusal must not depend on the time running out.
+        shell.line_time = std::time::Duration::from_secs(600);
+
+        for costly in ["$(".repeat(10_000), "A".repeat(300 * 1024)] {
+            drop_script(&mut shell, "f", format!("true {costly}\necho $?\n"));
+            let out = shell.execute("sh f");
+            assert_eq!(out.stderr, commands::FORK_REFUSED);
+            assert_eq!(out.stdout, "1\n");
+            assert!(matches!(
+                &shell.captures[0],
+                Capture::ScriptCommand { line, status: 1 } if line.starts_with("true ")
+            ));
+        }
+
+        drop_script(
+            &mut shell,
+            "big",
+            format!("echo hi {}", "$(".repeat(10_000)),
+        );
+        let out = shell.execute(r#"sh -c "$(cat big)""#);
+        assert_eq!(out.text, commands::FORK_REFUSED);
+    }
+
+    #[test]
+    fn no_line_a_client_can_type_is_too_costly_to_parse() {
+        let mut shell = Shell::new("root", "debian");
+        let out = shell.execute(&"$(".repeat(2048));
+        assert_ne!(out.stderr, commands::FORK_REFUSED);
+    }
+
+    #[test]
+    fn a_long_script_line_with_few_substitutions_still_runs() {
+        let mut shell = Shell::new("root", "debian");
+        let payload = "A".repeat(200 * 1024);
+        drop_script(
+            &mut shell,
+            "f",
+            format!("echo {payload} | wc -c; echo $(whoami) `whoami`"),
+        );
+        let out = shell.execute("sh f").stdout;
+        assert_eq!(out, format!("{}\nroot root\n", payload.len() + 1));
+    }
+
+    #[test]
+    fn variable_values_cannot_multiply_a_line() {
+        let mut shell = Shell::new("root", "debian");
+        shell.env.set("Y", &"y".repeat(4096));
+        let many = "$Y".repeat(1000);
+
+        let argv = shell.parse_line(&many);
+        assert_eq!(argv[0].len(), commands::MAX_COMMAND_OUTPUT_BYTES);
+
+        shell.execute("wc -c << EOF");
+        let out = feed(&mut shell, &[&many, "EOF"]).stdout;
+        let count: usize = out.trim().parse().expect("a byte count");
+        assert!(count <= commands::MAX_COMMAND_OUTPUT_BYTES + 1, "{count}");
+    }
+
+    #[test]
+    fn a_line_out_of_time_expands_nothing_more() {
+        let mut shell = Shell::new("root", "debian");
+        shell.vfs.set_work_deadline(Some(std::time::Instant::now()));
+        assert_eq!(shell.parse_line("echo $(whoami)"), vec!["echo"]);
+        assert_eq!(shell.subst_stderr, "", "the substitution was started");
+        assert_eq!(shell.parse_line("echo $USER"), vec!["echo"]);
+    }
+
+    #[test]
+    fn a_line_out_of_time_opens_no_more_redirects() {
+        let mut shell = Shell::new("root", "debian");
+        shell.line_time = std::time::Duration::ZERO;
+        let out = shell.execute("> /tmp/late");
+        assert_eq!(out.stderr, commands::FORK_REFUSED);
+        assert!(shell.vfs.resolve(shell.vfs.root(), "/tmp/late").is_none());
+    }
+
+    #[test]
+    fn a_second_heredoc_leaves_no_deadline_behind() {
+        let mut shell = Shell::new("root", "debian");
+        shell.line_time = std::time::Duration::ZERO;
+        shell.execute("cat << A << B");
+        shell.resume("A");
+        assert!(shell.pending.is_some(), "the second document is open");
+        assert!(shell.vfs.entries(shell.vfs.root()).is_some());
+    }
 }
