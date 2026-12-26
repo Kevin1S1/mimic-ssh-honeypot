@@ -1,5 +1,5 @@
 use mimic::commands::MAX_COMMAND_OUTPUT_BYTES;
-use mimic::shell::Shell;
+use mimic::shell::{Capture, Shell};
 
 fn run(shell: &mut Shell, line: &str) -> String {
     shell.execute(line).text
@@ -108,4 +108,67 @@ fn ls_large_directory_is_truncated() {
             "truncated output must end with the truncation notice"
         );
     }
+}
+
+#[test]
+fn reading_one_file_many_times_does_not_buffer_every_copy() {
+    let mut shell = Shell::new("root", "debian");
+    let cwd = shell.cwd;
+    shell
+        .vfs
+        .add_file(cwd, "b", vec![b'A'; 7 * 1024 * 1024], 0o644, 0, 0);
+
+    let started = std::time::Instant::now();
+    for tool in ["cat", "sha512sum", "wc", "head -c 9999999", "tar cf /tmp/t"] {
+        shell.execute(&format!("{tool}{}", " b".repeat(1000)));
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Shell::MAX_LINE_TIME * 5 + std::time::Duration::from_secs(5),
+        "five lines took {elapsed:?}"
+    );
+}
+
+#[test]
+fn a_line_past_its_time_reads_and_dispatches_nothing_more() {
+    let mut shell = Shell::new("root", "debian");
+    shell.vfs.set_work_deadline(Some(std::time::Instant::now()));
+    assert!(shell.vfs.out_of_time());
+    assert!(shell.vfs.entries(shell.vfs.root()).is_none());
+
+    assert_eq!(run(&mut shell, "echo next"), "next\n");
+    assert!(!shell.vfs.out_of_time(), "the next line starts afresh");
+}
+
+#[test]
+fn nested_scripts_cannot_multiply_what_is_logged() {
+    let mut shell = Shell::new("root", "debian");
+    let cwd = shell.cwd;
+    let long_line = format!("true {}\n", "A".repeat(1024 * 1024));
+    shell.vfs.add_file(cwd, "s", long_line, 0o755, 0, 0);
+    shell
+        .vfs
+        .add_file(cwd, "u", "sh s\n".repeat(20), 0o755, 0, 0);
+    shell
+        .vfs
+        .add_file(cwd, "many", "true\n".repeat(4000), 0o755, 0, 0);
+
+    shell.execute("sh u");
+    let held: usize = shell
+        .captures
+        .iter()
+        .map(|capture| match capture {
+            Capture::ScriptCommand { line, .. } => line.capacity(),
+            other => panic!("unexpected capture {other:?}"),
+        })
+        .sum();
+    assert!(!shell.captures.is_empty());
+    assert!(held < 256 * 1024, "{held} bytes held for 20 nested runs");
+
+    shell.execute("sh many");
+    assert!(shell.captures.len() * 512 <= Shell::MAX_CAPTURE_BYTES_PER_LINE);
+    assert!(
+        shell.dropped_captures > 0,
+        "the loss is counted, not silent"
+    );
 }

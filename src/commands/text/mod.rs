@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::file_read::{read_vfs_file, Access, ReadFailure};
+use super::file_read::{read_vfs_file, Access};
 use super::{CommandResult, MAX_COMMAND_OUTPUT_BYTES};
 use crate::shell::Shell;
 
@@ -27,10 +27,8 @@ pub use sed::sed;
 pub use tr::tr;
 
 fn vfs_file<'a>(shell: &'a Shell, tool: &str, path: &str) -> Result<Cow<'a, [u8]>, String> {
-    read_vfs_file(shell, path, Access::Unchecked).map_err(|failure| match failure {
-        ReadFailure::Missing => format!("{tool}: {path}: No such file or directory\n"),
-        _ => format!("{tool}: {path}: Is a directory\n"),
-    })
+    read_vfs_file(shell, path, Access::Unchecked)
+        .map_err(|failure| format!("{tool}: {path}: {}\n", failure.reason()))
 }
 
 fn flag_value<'a>(

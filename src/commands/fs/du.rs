@@ -1,5 +1,5 @@
 ﻿use super::format::{allocated_kib, human_size};
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, MAX_COMMAND_OUTPUT_BYTES};
 use crate::shell::Shell;
 use crate::vfs::NodeId;
 
@@ -55,6 +55,9 @@ pub fn du(shell: &Shell, args: &[String]) -> CommandResult {
     let mut errs = String::new();
     let mut status = 0;
     for path in operands {
+        if out.len() > MAX_COMMAND_OUTPUT_BYTES {
+            break;
+        }
         let Some(id) = shell.vfs.resolve(shell.cwd, path) else {
             errs.push_str(&format!(
                 "du: cannot access '{path}': No such file or directory\n"

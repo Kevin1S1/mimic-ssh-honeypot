@@ -7,6 +7,7 @@ pub mod snapshot;
 pub use nodes::{Metadata, Node, NodeId, NodeKind, S_IFDIR, S_IFLNK, S_IFREG};
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 pub const DEFAULT_FILE_MODE: u32 = 0o644;
 
@@ -14,7 +15,7 @@ const MAX_SYMLINK_DEPTH: usize = 40;
 
 const MAX_VFS_NODES: usize = 2_000;
 
-const MAX_VFS_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_VFS_BYTES: usize = 8 * 1024 * 1024;
 
 const MAX_VFS_DEPTH: usize = 128;
 
@@ -26,6 +27,8 @@ pub struct Vfs {
     root: NodeId,
 
     content_bytes: usize,
+
+    work_deadline: Option<Instant>,
 }
 
 impl Default for Vfs {
@@ -48,7 +51,19 @@ impl Vfs {
             nodes: vec![root],
             root: 0,
             content_bytes: 0,
+            work_deadline: None,
         }
+    }
+
+    pub fn set_work_deadline(&mut self, deadline: Option<Instant>) {
+        self.work_deadline = deadline;
+    }
+
+    /// Whether the line being run has used up its time. Checked where the work
+    /// scales with attacker input: every dispatch, file read and directory walk.
+    pub fn out_of_time(&self) -> bool {
+        self.work_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     pub fn root(&self) -> NodeId {
