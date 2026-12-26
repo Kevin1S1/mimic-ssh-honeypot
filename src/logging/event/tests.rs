@@ -114,6 +114,7 @@ fn every_event_carries_the_envelope_and_the_right_level() {
             "aa",
             "/q/aa",
             false,
+            false,
         );
         quarantine_session_cap(1, peer());
         quarantine_global_cap(1, peer());
