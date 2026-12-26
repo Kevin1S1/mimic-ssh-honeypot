@@ -12,6 +12,7 @@ pub fn upload(
     stored_sha256: &str,
     stored_path: &str,
     truncated: bool,
+    interrupted: bool,
 ) {
     let (src_ip, src_port) = peer_parts(peer);
     let name = sanitise_field(name);
@@ -34,6 +35,7 @@ pub fn upload(
         stored_sha256 = %stored_sha256,
         stored_path = %stored_path,
         truncated,
+        interrupted,
     );
 }
 
