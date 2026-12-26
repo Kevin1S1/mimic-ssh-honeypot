@@ -50,6 +50,9 @@ impl Vfs {
     }
 
     pub fn entries(&self, id: NodeId) -> Option<Vec<(String, NodeId)>> {
+        if self.out_of_time() {
+            return None;
+        }
         match &self.nodes[id].kind {
             NodeKind::Directory { children } => {
                 Some(children.iter().map(|(k, v)| (k.clone(), *v)).collect())

@@ -1,4 +1,4 @@
-use super::MimicHandler;
+use super::{off_the_reactor, MimicHandler};
 use crate::logging::event::CommandSource;
 use crate::network::scp::{ScpMode, ScpSink};
 use russh::server::Session;
@@ -46,9 +46,9 @@ impl MimicHandler {
         session: &mut Session,
     ) -> Result<(), russh::Error> {
         self.shell().interactive = false;
-        let mut result = self.shell().execute(cmd);
+        let mut result = off_the_reactor(|| self.shell().execute(cmd));
 
-        if let Some(finished) = self.shell().finish_heredoc_at_eof() {
+        if let Some(finished) = off_the_reactor(|| self.shell().finish_heredoc_at_eof()) {
             self.log_closed_heredoc();
             result = finished;
         }

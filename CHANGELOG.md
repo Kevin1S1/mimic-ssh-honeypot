@@ -98,6 +98,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now binds its writable `StateDirectory` onto `/data` (#106).
 
 ### Security
+- One submitted line can no longer stall the sensor or exhaust its memory and
+  disk (#116):
+  - A line is cut off after 2 s of run time. The dispatch budget counted
+    commands, not their work, so one line reading a large file many times could
+    block every session. Commands now also run off the async worker.
+  - `cat`, `head`, `ls`, `du`, `grep` and `tar` stop buffering once their output
+    can no longer be used, instead of building it in full and truncating it.
+  - Events recorded while a line runs are capped at 4096 bytes per text and
+    1 MiB per line; `captures_dropped` reports what did not fit.
+  - New `logging.max_total_bytes` stops file logging at a total size and logs
+    `log_file_cap`. The reference config sets 2 GiB.
 - `curve25519-dalek` updated to 5.1.0 to fix RUSTSEC-2026-0620 (wrong scalar
   multiplication results in the AVX-512 backend), and `sha2` updated from the
   yanked 0.11.2 to 0.11.3 and `pin-project-lite` from the yanked 0.2.17 to

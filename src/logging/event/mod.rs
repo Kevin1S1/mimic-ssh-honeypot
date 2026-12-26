@@ -99,14 +99,14 @@ mod connection;
 mod quarantine;
 mod service;
 
-pub use activity::{command, download, subsystem_request, CommandSource};
+pub use activity::{captures_dropped, command, download, subsystem_request, CommandSource};
 pub use auth::auth_attempt;
 pub use connection::{
     client_banner, connection_closed, connection_opened, connection_rejected, login_timeout,
     session_timeout,
 };
 pub use quarantine::{quarantine_error, quarantine_global_cap, quarantine_session_cap, upload};
-pub use service::{accept_error, listening, log_retention_pruned, shutdown};
+pub use service::{accept_error, listening, log_file_cap, log_retention_pruned, shutdown};
 
 #[cfg(test)]
 mod tests;

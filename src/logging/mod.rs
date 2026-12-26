@@ -1,7 +1,9 @@
+mod capped;
 pub mod event;
 
 use crate::config::LoggingConfig;
 use anyhow::{Context, Result};
+use capped::CappedWriter;
 use tracing::Subscriber;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
@@ -72,7 +74,8 @@ pub fn init(config: &LoggingConfig) -> Result<Option<WorkerGuard>> {
         .build(dir)
         .with_context(|| format!("initialising rolling log appender in {}", dir.display()))?;
 
-    let (file_writer, guard) = tracing_appender::non_blocking(appender);
+    let capped = CappedWriter::new(appender, dir, config.max_total_bytes);
+    let (file_writer, guard) = tracing_appender::non_blocking(capped);
     build_subscriber(filter, std::io::stdout.and(file_writer)).init();
     Ok(Some(guard))
 }
@@ -86,8 +89,14 @@ fn prune_expired(dir: &std::path::Path, retention_days: usize) -> usize {
     prune_before(dir, cutoff)
 }
 
-fn prune_before(dir: &std::path::Path, cutoff: std::time::SystemTime) -> usize {
+fn is_own_log_file(name: &str) -> bool {
     let (prefix, suffix) = (format!("{LOG_PREFIX}."), format!(".{LOG_SUFFIX}"));
+    name.len() >= prefix.len() + suffix.len()
+        && name.starts_with(&prefix)
+        && name.ends_with(&suffix)
+}
+
+fn prune_before(dir: &std::path::Path, cutoff: std::time::SystemTime) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -96,10 +105,7 @@ fn prune_before(dir: &std::path::Path, cutoff: std::time::SystemTime) -> usize {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
 
-        if name.len() < prefix.len() + suffix.len()
-            || !name.starts_with(&prefix)
-            || !name.ends_with(&suffix)
-        {
+        if !is_own_log_file(name) {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };

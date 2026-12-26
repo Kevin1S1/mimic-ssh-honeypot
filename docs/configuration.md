@@ -40,6 +40,7 @@ host_key_dir       = "/data/host_keys"  # persisted Ed25519, RSA + ECDSA keys
 # a daily-rotated file there, for log shippers and manual reads.
 dir            = "/data/logs"
 # retention_days = 30           # omit to keep logs forever
+# max_total_bytes = 2147483648  # stop writing files past 2 GiB; omit for no limit
 
 [auth]
 # accept_all   – every password succeeds immediately (maximum interaction)

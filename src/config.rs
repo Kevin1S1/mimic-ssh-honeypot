@@ -66,6 +66,8 @@ pub struct LoggingConfig {
     pub dir: Option<PathBuf>,
 
     pub retention_days: Option<usize>,
+
+    pub max_total_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -203,6 +205,10 @@ impl LoggingConfig {
                 "logging.retention_days must be between 1 and {MAX_RETENTION_DAYS}"
             );
         }
+        anyhow::ensure!(
+            self.max_total_bytes != Some(0),
+            "logging.max_total_bytes must be greater than 0"
+        );
         Ok(())
     }
 }
@@ -287,6 +293,13 @@ mod tests {
     #[test]
     fn rejects_out_of_range_retention_days() {
         let path = temp_config("[logging]\nretention_days = 0\n");
+        assert!(Config::load(Some(&path)).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_a_zero_log_size_cap() {
+        let path = temp_config("[logging]\nmax_total_bytes = 0\n");
         assert!(Config::load(Some(&path)).is_err());
         let _ = std::fs::remove_file(&path);
     }

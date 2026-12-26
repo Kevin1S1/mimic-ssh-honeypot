@@ -3,7 +3,7 @@ use super::{resolve_parent, strip_trailing_slashes};
 use crate::commands::CommandResult;
 use crate::shell::Shell;
 use crate::vfs::nodes::{Metadata, NodeKind, S_IFDIR, S_IFLNK};
-use crate::vfs::{NodeId, DEFAULT_FILE_MODE};
+use crate::vfs::{NodeId, DEFAULT_FILE_MODE, MAX_VFS_BYTES};
 
 fn apply_tar_flags(
     chars: &str,
@@ -107,6 +107,10 @@ struct TarBuild {
 }
 
 fn tar_walk(shell: &Shell, id: NodeId, name: &str, build: &mut TarBuild) {
+    // Past this size the archive can no longer be stored, so stop buffering it.
+    if build.bytes.len() > MAX_VFS_BYTES {
+        return;
+    }
     if build.archive == Some(id) {
         build
             .errs
