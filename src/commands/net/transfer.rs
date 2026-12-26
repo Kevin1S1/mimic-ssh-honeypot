@@ -106,7 +106,7 @@ pub fn wget(shell: &mut Shell, args: &[String]) -> CommandResult {
             out.push_str(&wget_transcript(url, &host, &base, size));
         }
     }
-    CommandResult::ok(out)
+    CommandResult::streams("", out, 0)
 }
 
 fn parse_wget_args(args: &[String]) -> WgetOptions {
@@ -180,6 +180,7 @@ pub fn curl(shell: &mut Shell, args: &[String]) -> CommandResult {
     }
 
     let mut out = String::new();
+    let mut progress = String::new();
     for url in &options.urls {
         let (host, base) = url_parts(url);
         let dest = match (&options.output, options.remote_name) {
@@ -198,10 +199,10 @@ pub fn curl(shell: &mut Shell, args: &[String]) -> CommandResult {
         if options.show_headers {
             out.push_str(&curl_headers(size));
         } else if !options.silent && !to_stdout {
-            out.push_str(&curl_progress(size));
+            progress.push_str(&curl_progress(size));
         }
     }
-    CommandResult::ok(out)
+    CommandResult::streams(out, progress, 0)
 }
 
 fn parse_curl_args(args: &[String]) -> CurlOptions {

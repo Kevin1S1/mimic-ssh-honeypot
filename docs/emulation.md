@@ -20,7 +20,7 @@ A Debian 12 filesystem snapshot is loaded at startup into the in-memory VFS:
 Home directories for non-root attackers are created automatically under
 `/home/<username>`.
 
-`/usr/bin` and `/usr/sbin` list 400 real Debian 12 binary names, sourced from
+`/usr/bin` and `/usr/sbin` list 402 real Debian 12 binary names, sourced from
 package filelists, matching `dpkg -l`. Most are listed for realism only. Running
 a listed-but-not-emulated name exits 0 with no output — the same outcome a real
 kernel gives an empty-but-executable file (`ENOEXEC` falls back to `/bin/sh`, and
@@ -38,7 +38,7 @@ an empty script does nothing). An unlisted name still gets `command not found`.
 | **Services** | `systemctl` (`status`/`is-active`/`is-enabled`/`list-units`/`start`/`stop`/`enable`/`disable`/`daemon-reload`), `service`, `nohup`, `chattr`, `lsattr`, `sleep`, `sync`, `nologin` |
 | **Identity** | `whoami`, `id`, `groups`, `uname` (`-a`/`-s`/`-n`/`-r`/`-v`/`-m`/`-o`), `arch`, `hostname`, `nproc`, `lscpu`, `lsb_release` (`-a`/`-s`/`-i`/`-d`/`-r`/`-c`), `tty`, `date` (`+FORMAT`) |
 | **Privilege** | `sudo` (transient elevation for one command; `-i`/`-s` hand over a root shell for the session), `su` (identity switch; prompts a non-root user for a password) |
-| **Shells** | `bash`/`sh` (`-c LINE`, a script operand read from the VFS, or piped stdin), `scp` (local copy; remote operands fail as unreachable) |
+| **Shells** | `bash`/`sh` (`-c LINE`, a script operand read from the VFS, or piped stdin), any executable script by its path (`./x.sh`), `busybox APPLET`, `scp` (local copy; remote operands fail as unreachable) |
 | **Environment** | `env`, `export`, `unset`, `clear` |
 | **Processes** | `ps` (`aux`/`-ef`), `top` (holds the screen and repaints until `q`; `-b`/`-n` dump once), `kill`, `pkill`, `killall`, `pidof`, `pgrep` (`-l`), `free`, `uptime` |
 | **Editors** | `vi`, `nano` — read-only screen-holding stubs: show the target file (or a blank buffer), quit on `vi`'s `:q`/`:q!`/`:wq`/`:x` or `nano`'s Ctrl-X. Typed text is never inserted or saved |
@@ -69,7 +69,20 @@ Directory listings honour Unix read permissions, so an unprivileged user running
 `ls /root` gets `Permission denied` just like a real box — and so does
 `cd /root`, which needs the directory's search bit.
 
+The shell knows pipelines, `;`/`&&`/`||`, redirects, here-documents, `$(…)`,
+`$((…))`, variables (`X=5`, `X=5 cmd`), `~` and globs (`*`, `?`, `[a-z]`).
+Commands also work by path (`/bin/ls`). A script or `sh -c` runs in a shell of
+its own, so its `cd` and variables do not reach the session, and each of its
+lines is logged as a `command` event with `source: script`.
+
+An uploaded ELF binary that is executable exits 0 without output, as a dropper
+that goes to the background would. It is never run. Other binary data fails with
+`Exec format error`, including the placeholder files `wget` and `curl` leave.
+
 ## Where the emulation deliberately stops
+
+**The shell has no control structures.** `for`, `while`, `if`, `case`, functions
+and `( … )` report `command not found` for their keywords.
 
 **The interpreters run nothing.** `python3 -c` and `perl -e` are emulated at the
 *invocation*: the payload is already captured verbatim in the `command` event,

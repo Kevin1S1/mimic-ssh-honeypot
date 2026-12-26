@@ -6,6 +6,7 @@ pub(crate) const USR_BIN: &[&str] = &[
     "base64",
     "basename",
     "bash",
+    "busybox",
     "cat",
     "chattr",
     "chgrp",

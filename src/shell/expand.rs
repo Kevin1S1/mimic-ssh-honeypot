@@ -96,6 +96,10 @@ impl Shell {
                     in_double = !in_double;
                     out.push(c);
                 }
+                '~' if words && !in_single && !in_double && stands_for_home(line, i) => {
+                    let home = self.env.get("HOME").unwrap_or("~").to_string();
+                    push_value(&mut out, &home, in_double);
+                }
                 '$' if !in_single => match self.parameter(&mut chars) {
                     Some(value) => emit(&mut out, mode, &value, in_double),
                     None => out.push('$'),
@@ -174,6 +178,19 @@ impl Shell {
         output
     }
 
+    /// Runs `sh`, a script or anything else that gets a shell process of its own:
+    /// its directory, variables and user do not reach the calling shell. A prompt
+    /// or screen it leaves open does, since the client has to answer it.
+    pub(crate) fn in_child_shell<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let session = Subshell::save(self);
+        let result = run(self);
+        let (pending, screen) = (self.pending.take(), self.screen.take());
+        session.restore(self);
+        self.pending = pending;
+        self.screen = screen;
+        result
+    }
+
     fn spend_substitution_budget(&mut self, mut value: String) -> String {
         value.truncate(commands::floor_char_boundary(&value, self.subst_budget));
         self.subst_budget -= value.len();
@@ -201,6 +218,15 @@ fn substitution_value(output: Output) -> String {
     let trimmed = value.trim_end_matches('\n').len();
     value.truncate(trimmed);
     value
+}
+
+fn stands_for_home(line: &str, at: usize) -> bool {
+    let starts_word = line[..at]
+        .chars()
+        .next_back()
+        .is_none_or(char::is_whitespace);
+    let next = line[at + 1..].chars().next();
+    starts_word && next.is_none_or(|c| c == '/' || c.is_whitespace())
 }
 
 fn is_name_start(c: char) -> bool {

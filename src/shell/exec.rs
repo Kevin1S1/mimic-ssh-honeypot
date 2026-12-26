@@ -82,7 +82,8 @@ impl Shell {
                 Err(message) => return Some(CommandResult::err(message, SYNTAX_ERROR_STATUS)),
             };
 
-            let argv = self.parse_line(&text);
+            let (assignments, command) = parser::split_assignments(&text);
+            let argv = self.parse_line(command);
             let sinks = match self.open_redirects(&redirects) {
                 Ok(sinks) => sinks,
 
@@ -92,11 +93,19 @@ impl Shell {
             push_capped(&mut stderr, &std::mem::take(&mut self.subst_stderr));
 
             if argv.is_empty() {
+                if !assignments.is_empty() {
+                    let status = self.assign(&assignments);
+                    push_capped(&mut stderr, &std::mem::take(&mut self.subst_stderr));
+                    last = Some(CommandResult::err("", status));
+                }
                 continue;
             }
             let stdout_is_tty =
                 i == last_stage && sinks.stdout_reaches_client() && self.subst_depth == 0;
-            let mut result = self.run_stage(&argv, piped.take(), stdout_is_tty, &sinks);
+            let stdin = piped.take();
+            let mut result = self.with_assignments(&assignments, |shell| {
+                shell.run_stage(&argv, stdin, stdout_is_tty, &sinks)
+            });
             push_capped(&mut stderr, &std::mem::take(&mut result.stderr));
             piped = Some(result.output.clone());
             last = Some(result);
