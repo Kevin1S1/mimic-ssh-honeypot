@@ -74,6 +74,12 @@ impl Shell {
 
         while let Some((i, c)) = chars.next() {
             if !in_single && (c == '$' || c == '`') {
+                // `dispatch` alone would not notice that the time is up: a
+                // variable dispatches nothing, and an unclosed `$(` is searched
+                // to the end, which for a here-document can be 1 MiB away.
+                if self.vfs.out_of_time() {
+                    return out;
+                }
                 if let Some(subst) = parser::substitution_at(line, i) {
                     let body = &line[subst.body.0..subst.body.1];
                     let value = if subst.arithmetic {
@@ -102,7 +108,10 @@ impl Shell {
                     push_value(&mut out, &home, in_double);
                 }
                 '$' if !in_single => match self.parameter(&mut chars) {
-                    Some(value) => emit(&mut out, mode, &value, in_double),
+                    Some(value) => {
+                        let value = self.spend_substitution_budget(value);
+                        emit(&mut out, mode, &value, in_double);
+                    }
                     None => out.push('$'),
                 },
                 c => out.push(c),

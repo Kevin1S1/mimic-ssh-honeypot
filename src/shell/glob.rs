@@ -1,6 +1,9 @@
 use super::Shell;
 use crate::vfs::NodeId;
 
+// NAME_MAX. Matching backtracks, which is quadratic in the length of the name.
+const MAX_NAME_BYTES: usize = 255;
+
 enum Element {
     Star,
     Any,
@@ -60,6 +63,9 @@ impl Glob {
     }
 
     pub fn matches(&self, text: &str) -> bool {
+        if text.len() > MAX_NAME_BYTES {
+            return false;
+        }
         let text: Vec<char> = text.chars().collect();
         let (mut at, mut i) = (0, 0);
         let mut star: Option<(usize, usize)> = None;
@@ -247,6 +253,14 @@ mod tests {
         assert!(glob_match(r"\*", "*"));
         assert!(!glob_match(r"\*", "a"));
         assert!(!glob_match(&r"[\]".repeat(200_000), "a"));
+    }
+
+    #[test]
+    fn only_a_name_a_real_filesystem_can_hold_is_matched() {
+        let longest = "a".repeat(MAX_NAME_BYTES);
+        assert!(glob_match("*a", &longest));
+        assert!(!glob_match(&("*a".repeat(24) + "b"), &longest));
+        assert!(!glob_match("*a", &(longest + "a")));
     }
 
     fn echo(shell: &mut Shell, words: &str) -> String {

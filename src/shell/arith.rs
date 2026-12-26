@@ -1,6 +1,8 @@
 use super::env::Env;
 
 const MAX_DEPTH: u32 = 32;
+// Anything longer is no number, and trimming it for every mention adds up.
+const MAX_NUMBER_BYTES: usize = 64;
 const TWO_CHAR_OPS: &[&str] = &["==", "!=", "<=", ">=", "**"];
 const ONE_CHAR_OPS: &[&str] = &["+", "-", "*", "/", "%", "(", ")", "<", ">"];
 const COMPARISON_OPS: &[&str] = &["==", "!=", "<=", ">=", "<", ">"];
@@ -205,6 +207,7 @@ impl Parser<'_> {
             Token::Name(name) => Some(
                 self.env
                     .get(&name)
+                    .filter(|value| value.len() <= MAX_NUMBER_BYTES)
                     .and_then(|value| value.trim().parse().ok())
                     .unwrap_or(0),
             ),
@@ -219,6 +222,15 @@ mod tests {
 
     fn env() -> Env {
         Env::login("root", "/root", "debian")
+    }
+
+    #[test]
+    fn a_value_too_long_for_a_number_counts_as_zero() {
+        let mut env = env();
+        env.set("N", " 5 ");
+        assert_eq!(eval(&env, "N+1"), Some(6));
+        env.set("N", &format!("{}5", " ".repeat(MAX_NUMBER_BYTES)));
+        assert_eq!(eval(&env, "N+1"), Some(1));
     }
 
     #[test]

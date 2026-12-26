@@ -161,6 +161,8 @@ impl Shell {
         let out = self.execute(command);
 
         self.heredoc_stdin = None;
+        // `execute` leaves it set when the command opens another here-document.
+        self.vfs.set_work_deadline(None);
         out
     }
 }

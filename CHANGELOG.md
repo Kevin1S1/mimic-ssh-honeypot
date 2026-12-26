@@ -119,6 +119,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     1 MiB per line; `captures_dropped` reports what did not fit.
   - New `logging.max_total_bytes` stops file logging at a total size and logs
     `log_file_cap`. The reference config sets 2 GiB.
+- Long lines inside a script no longer get around the per-line limits (#124).
+  Lines that are too long or too costly to parse are refused, variable values
+  count towards the 1 MiB a line may splice into itself, and expansion,
+  redirects, file name patterns and `find` respect the 2 s limit.
 - `curve25519-dalek` updated to 5.1.0 to fix RUSTSEC-2026-0620 (wrong scalar
   multiplication results in the AVX-512 backend), and `sha2` updated from the
   yanked 0.11.2 to 0.11.3 and `pin-project-lite` from the yanked 0.2.17 to

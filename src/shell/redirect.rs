@@ -70,6 +70,9 @@ impl Shell {
     pub(super) fn open_redirects(&mut self, redirects: &[Redirect]) -> Result<Sinks, String> {
         let mut sinks = Sinks::default();
         for redirect in redirects {
+            if self.vfs.out_of_time() {
+                return Err(commands::FORK_REFUSED.to_string());
+            }
             if matches!(&redirect.target, Target::Dup(s) if *s == redirect.stream) {
                 continue;
             }

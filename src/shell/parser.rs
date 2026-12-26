@@ -52,6 +52,13 @@ pub fn substitution_at(line: &str, i: usize) -> Option<Substitution> {
     }
 }
 
+/// Bytes one pass over `line` reads at most looking for the end of each `$(`.
+/// An unclosed one is searched to the end of the line and so is every opener
+/// after it. Backticks need no charge: once one is unclosed, no later one opens.
+pub fn substitution_scan_cost(line: &str) -> usize {
+    line.match_indices("$(").map(|(i, _)| line.len() - i).sum()
+}
+
 fn backtick_at(bytes: &[u8], start: usize) -> Option<Substitution> {
     let mut j = start + 1;
     while j < bytes.len() {
@@ -498,50 +505,53 @@ impl Word {
 }
 
 pub fn tokenize(line: &str) -> Vec<String> {
-    split_words(line)
-        .into_iter()
-        .map(|word| word.text)
-        .collect()
+    split_words(line).map(|word| word.text).collect()
 }
 
-pub fn split_words(line: &str) -> Vec<Word> {
+pub fn split_words(line: &str) -> impl Iterator<Item = Word> + '_ {
     words(line, char::is_whitespace)
 }
 
 /// The value of an assignment: quotes removed, but never split into words.
 pub fn unquote_value(raw: &str) -> String {
-    let word = words(raw, |_| false).pop();
+    let word = words(raw, |_| false).next();
     word.map(|word| word.text).unwrap_or_default()
 }
 
-fn words(line: &str, is_separator: fn(char) -> bool) -> Vec<Word> {
-    let mut words = Vec::new();
-    let mut current: Option<Word> = None;
+// One word at a time: a `Word` takes many times the bytes of a short word, and
+// one line can expand to hundreds of thousands of them.
+fn words(line: &str, is_separator: fn(char) -> bool) -> impl Iterator<Item = Word> + '_ {
     let mut quotes = Quotes::default();
     let mut chars = line.chars().peekable();
 
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' | '"' if quotes.toggle(c) => {
-                current.get_or_insert_default();
-            }
-            '\\' if !quotes.single => match chars.peek() {
-                Some(&next) if !quotes.double || matches!(next, '$' | '`' | '"' | '\\') => {
-                    current.get_or_insert_default().push_quoted(next);
-                    chars.next();
+    std::iter::from_fn(move || {
+        let mut current: Option<Word> = None;
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' | '"' if quotes.toggle(c) => {
+                    current.get_or_insert_default();
                 }
-                Some(_) => current.get_or_insert_default().push_quoted('\\'),
+                '\\' if !quotes.single => match chars.peek() {
+                    Some(&next) if !quotes.double || matches!(next, '$' | '`' | '"' | '\\') => {
+                        current.get_or_insert_default().push_quoted(next);
+                        chars.next();
+                    }
+                    Some(_) => current.get_or_insert_default().push_quoted('\\'),
 
-                None => {}
-            },
-            c if quotes.is_quoted() => current.get_or_insert_default().push_quoted(c),
-            c if is_separator(c) => words.extend(current.take()),
-            c => current.get_or_insert_default().push(c),
+                    None => {}
+                },
+                c if quotes.is_quoted() => current.get_or_insert_default().push_quoted(c),
+                c if is_separator(c) => {
+                    if current.is_some() {
+                        return current;
+                    }
+                }
+                c => current.get_or_insert_default().push(c),
+            }
         }
-    }
 
-    words.extend(current);
-    words
+        current
+    })
 }
 
 /// Splits leading `NAME=value` words off a command. The values are still raw.

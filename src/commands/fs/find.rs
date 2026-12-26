@@ -52,6 +52,9 @@ fn find_walk(
     type_filter: Option<char>,
     out: &mut String,
 ) {
+    if vfs.out_of_time() {
+        return;
+    }
     let node = vfs.node(id);
     let is_dir = node.meta.is_dir();
     let base = if node.name.is_empty() {
@@ -100,5 +103,12 @@ mod tests {
         let dirs_only = run(&mut shell, "find /tmp/d -type d");
         assert!(dirs_only.contains("/tmp/d/sub"));
         assert!(!dirs_only.contains("a.txt"));
+    }
+
+    #[test]
+    fn a_find_that_is_out_of_time_visits_nothing_more() {
+        let mut shell = Shell::new("root", "debian");
+        shell.vfs.set_work_deadline(Some(std::time::Instant::now()));
+        assert_eq!(super::find(&shell, &["/etc".to_string()]).output, "");
     }
 }
