@@ -1,14 +1,11 @@
-use super::{NodeId, NodeKind, Vfs, MAX_SYMLINK_DEPTH};
+use super::{NodeId, NodeKind, Vfs, MAX_SYMLINKS_FOLLOWED, MAX_SYMLINK_TARGET_BYTES};
 
 impl Vfs {
     pub fn resolve(&self, start: NodeId, path: &str) -> Option<NodeId> {
-        self.resolve_inner(start, path, 0)
+        self.resolve_inner(start, path, &mut 0)
     }
 
-    fn resolve_inner(&self, start: NodeId, path: &str, depth: usize) -> Option<NodeId> {
-        if depth > MAX_SYMLINK_DEPTH {
-            return None;
-        }
+    fn resolve_inner(&self, start: NodeId, path: &str, followed: &mut usize) -> Option<NodeId> {
         let mut current = if path.starts_with('/') {
             self.root
         } else {
@@ -25,18 +22,25 @@ impl Vfs {
                         NodeKind::Directory { children } => *children.get(name)?,
                         _ => return None,
                     };
-                    current = self.follow(child, depth)?;
+                    current = self.follow(child, followed)?;
                 }
             }
         }
         Some(current)
     }
 
-    fn follow(&self, id: NodeId, depth: usize) -> Option<NodeId> {
+    fn follow(&self, id: NodeId, followed: &mut usize) -> Option<NodeId> {
         match &self.nodes[id].kind {
             NodeKind::Symlink { target } => {
+                if *followed >= MAX_SYMLINKS_FOLLOWED
+                    || target.len() > MAX_SYMLINK_TARGET_BYTES
+                    || self.out_of_time()
+                {
+                    return None;
+                }
+                *followed += 1;
                 let parent = self.nodes[id].parent.unwrap_or(self.root);
-                self.resolve_inner(parent, target, depth + 1)
+                self.resolve_inner(parent, target, followed)
             }
             _ => Some(id),
         }

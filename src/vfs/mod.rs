@@ -11,7 +11,11 @@ use std::time::Instant;
 
 pub const DEFAULT_FILE_MODE: u32 = 0o644;
 
-const MAX_SYMLINK_DEPTH: usize = 40;
+// In total per lookup, as on Linux; nesting alone does not bound the work.
+const MAX_SYMLINKS_FOLLOWED: usize = 40;
+
+// PATH_MAX without its terminating NUL.
+const MAX_SYMLINK_TARGET_BYTES: usize = 4095;
 
 const MAX_VFS_NODES: usize = 2_000;
 
@@ -60,7 +64,8 @@ impl Vfs {
     }
 
     /// Whether the line being run has used up its time. Checked where the work
-    /// scales with attacker input: every dispatch, file read and directory walk.
+    /// scales with attacker input: every dispatch, file read, directory walk and
+    /// symlink followed.
     pub fn out_of_time(&self) -> bool {
         self.work_deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
