@@ -122,6 +122,7 @@ impl MimicHandler {
             &stored.sha256,
             &stored.path,
             file.truncated,
+            file.interrupted,
         );
     }
 
@@ -137,6 +138,7 @@ impl MimicHandler {
             &stored.sha256,
             &stored.path,
             upload.truncated,
+            upload.interrupted,
         );
     }
 

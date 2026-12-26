@@ -1,3 +1,4 @@
+use super::banner::BannerTap;
 use super::logins::LoginMemory;
 use super::quarantine::measure_dir_size;
 use super::MimicHandler;
@@ -125,6 +126,7 @@ pub(super) async fn run_session(
 ) {
     let (session_id, peer) = (handler.session_id, handler.peer);
     let authenticated = Arc::clone(&handler.authenticated);
+    let stream = BannerTap::new(stream, session_id, peer);
     let session = match russh::server::run_stream(server_config, stream, handler).await {
         Ok(session) => session,
         Err(err) => {

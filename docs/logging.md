@@ -49,7 +49,7 @@ captures stdout:
 
 // Public key offered: the fingerprint is a pivotable IOC in a way a sprayed
 // password rarely is, since attackers reuse key material across campaigns.
-{"fields":{"event":"auth_attempt","sensor_name":"mimic","session_id":42,"username":"root","method":"publickey","fingerprint":"SHA256:6dq…","accepted":false}}
+{"fields":{"event":"auth_attempt","sensor_name":"mimic","session_id":42,"username":"root","method":"publickey","key_fingerprint":"SHA256:6dq…","accepted":false}}
 
 // The client's own SSH implementation — often the single most useful triage
 // field for separating commodity botnets from targeted activity.
@@ -66,9 +66,12 @@ captures stdout:
 
 // SCP/SFTP upload captured. `sha256` is the complete payload as it came off the
 // wire — the hash to look up in an IOC feed. `stored_sha256` is what is on disk
-// (and the quarantine filename); the two differ only when `truncated`.
+// (and the quarantine filename); the two differ only when `truncated`. An SFTP
+// client that seeks while writing has no single wire order, so there `sha256` is
+// the hash of the stored bytes. `interrupted` marks a transfer that broke off:
+// `size` and both hashes then describe the part that arrived.
 // `stored_path` always uses `/` separators, so it is the same shape everywhere.
-{"fields":{"event":"upload","sensor_name":"mimic","session_id":42,"peer":"…","name":"bot.elf","dest":"/tmp/bot.elf","size":98304,"sha256":"a3f…","stored_sha256":"a3f…","stored_path":"/data/quarantine/a3f…","truncated":false}}
+{"fields":{"event":"upload","sensor_name":"mimic","session_id":42,"peer":"…","name":"bot.elf","dest":"/tmp/bot.elf","size":98304,"sha256":"a3f…","stored_sha256":"a3f…","stored_path":"/data/quarantine/a3f…","truncated":false,"interrupted":false}}
 
 // Session ended
 {"fields":{"event":"connection_closed","sensor_name":"mimic","boot_id":"3f9c…","session_id":42,"peer":"…","duration_secs":37,"command_count":9}}
@@ -107,12 +110,12 @@ The remaining `WARN`s (`accept_error`, `quarantine_session_cap`,
 | `log_retention_pruned` | INFO | no | The retention sweep deleted rotated log files past `logging.retention_days`. |
 | `connection_rejected` | INFO | **no `session_id`** | Refused before a session existed (`per_ip_limit` / `global_limit`). |
 | `connection_opened` | INFO | yes | A session was created. |
-| `client_banner` | INFO | yes | The client's SSH version string, at first channel open. |
-| `auth_attempt` | INFO / **WARN** if `accepted` | yes | A credential was offered. Carries `password` (cleartext) or a public-key `fingerprint`. |
+| `client_banner` | INFO | yes | The first line the client sent, normally its SSH version string. Logged whether or not a login follows, and also for clients that do not speak SSH. |
+| `auth_attempt` | INFO / **WARN** if `accepted` | yes | A credential was offered. Carries `password` (cleartext) or a public-key `key_fingerprint`. |
 | `command` | INFO | yes | A command line ran. Carries `source` and `status`. |
 | `download` | INFO | yes | A remote endpoint was named (`wget`/`curl`/`nc`, or a `python3`/`perl` one-liner). No real request was made. |
 | `subsystem_request` | INFO | yes | A subsystem (e.g. SFTP) was requested. |
-| `upload` | WARN | yes | An SCP/SFTP payload was captured to the quarantine store. |
+| `upload` | WARN | yes | An SCP/SFTP payload was captured to the quarantine store, also when the transfer was cut off (`interrupted`). |
 | `quarantine_session_cap` | WARN | yes | The session hit its real-disk write cap; the payload is still in the VFS. |
 | `quarantine_global_cap` | WARN | yes | The honeypot hit its global quarantine storage cap; the payload is still in the VFS. |
 | `quarantine_error` | WARN | yes | **A payload capture failed.** The one to page on when the sensor itself is the problem. |
