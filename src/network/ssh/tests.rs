@@ -1,5 +1,6 @@
 use super::quarantine::QUARANTINE_SESSION_MULTIPLIER;
 use super::screen::{SCREEN_HOME, SCREEN_REFRESH};
+use super::terminal::DELETE;
 use super::*;
 use crate::config::AuthConfig;
 use crate::network::digest::sha256_hex;
@@ -656,12 +657,12 @@ async fn a_shell_without_a_pty_runs_no_line_editor() {
     assert_eq!(status, Some(2), "missing exit status");
 }
 
-fn handler_typing(line: &str, completion_time_left: Duration) -> MimicHandler {
+fn handler_typing(line: &str, editing_time_left: Duration) -> MimicHandler {
     let mut handler = handler_with(Config::default(), Arc::default());
     for byte in line.bytes() {
         handler.editor.input(byte);
     }
-    handler.completion_time_left = completion_time_left;
+    handler.editing_time_left = editing_time_left;
     handler
 }
 
@@ -675,13 +676,13 @@ async fn tabs_in_one_packet_share_their_time() {
     assert!(shown < 1_000_000, "the time never ran out");
     assert!(handler.complete_current_word().is_empty());
 
-    handler.completion_time_left = Duration::from_secs(60);
+    handler.editing_time_left = Duration::from_secs(60);
     assert!(!handler.complete_current_word().is_empty());
 }
 
 #[tokio::test]
 async fn a_completion_leaves_no_deadline_behind() {
-    for time in [Duration::from_nanos(1), MAX_COMPLETION_TIME] {
+    for time in [Duration::from_nanos(1), MAX_EDITING_TIME] {
         let mut handler = handler_typing("ls /etc/", time);
         handler.complete_current_word();
         std::thread::sleep(time);
@@ -692,12 +693,56 @@ async fn a_completion_leaves_no_deadline_behind() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_completion_does_not_hold_up_other_tasks() {
     let session = tokio::spawn(async {
-        let mut handler = handler_typing("ls /etc/", MAX_COMPLETION_TIME);
+        let mut handler = handler_typing("ls /etc/", MAX_EDITING_TIME);
         let other = tokio::spawn(async {});
         let started = Instant::now();
         while !other.is_finished() && started.elapsed() < Duration::from_secs(20) {
-            handler.completion_time_left = MAX_COMPLETION_TIME;
+            handler.editing_time_left = MAX_EDITING_TIME;
             handler.complete_current_word();
+        }
+        other.is_finished()
+    });
+    assert!(session.await.expect("session task"), "the worker was held");
+}
+
+fn handler_searching(editing_time_left: Duration) -> MimicHandler {
+    handler_typing("cat /etc/passwd\rls\r\x12", editing_time_left)
+}
+
+fn shows_a_match(handler: &mut MimicHandler) -> bool {
+    let reaction = handler.edit_line(b'c');
+    let erased = handler.edit_line(DELETE);
+    assert!(matches!(erased, Reaction::Write(_)));
+    match reaction {
+        Reaction::Write(shown) => shown.ends_with(b"cat /etc/passwd\x1b[K"),
+        other => panic!("unexpected reaction: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn searches_and_tabs_in_one_packet_share_their_time() {
+    let mut handler = handler_searching(Duration::from_millis(50));
+
+    let shown = (0..1_000_000)
+        .take_while(|_| shows_a_match(&mut handler))
+        .count();
+    assert!(shown < 1_000_000, "the time never ran out");
+    assert!(handler.editing_time_left.is_zero());
+    assert!(handler.complete_current_word().is_empty());
+
+    handler.editing_time_left = Duration::from_secs(60);
+    assert!(shows_a_match(&mut handler));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_search_does_not_hold_up_other_tasks() {
+    let session = tokio::spawn(async {
+        let mut handler = handler_searching(MAX_EDITING_TIME);
+        let other = tokio::spawn(async {});
+        let started = Instant::now();
+        while !other.is_finished() && started.elapsed() < Duration::from_secs(20) {
+            handler.editing_time_left = MAX_EDITING_TIME;
+            shows_a_match(&mut handler);
         }
         other.is_finished()
     });
@@ -1183,6 +1228,48 @@ async fn a_sleep_cannot_outlast_the_session_cap() {
     })
     .await
     .expect("queued sleeps kept the session alive past max_session_secs");
+}
+
+#[tokio::test]
+async fn no_line_runs_once_the_session_time_is_up() {
+    const CAP_SECS: u64 = 2;
+
+    for pty in [true, false] {
+        let (handle, _dir) = honeypot_with(&format!("late-lines-{pty}"), CAP_SECS).await;
+        let mut channel = open_channel(&handle).await;
+        if pty {
+            request_pty(&channel).await;
+        }
+        channel.request_shell(true).await.expect("shell request");
+        channel
+            .data(&b"echo ear''ly\nsleep 20\necho la''te\n"[..])
+            .await
+            .expect("queued lines");
+
+        let out = read_text(&mut channel, Duration::from_secs(15)).await;
+        assert!(out.contains("early"), "pty {pty}: nothing ran: {out:?}");
+        assert!(!out.contains("late"), "pty {pty}: ran too late: {out:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_session_cap_holds_for_a_peer_that_leaves_output_unread() {
+    const CAP_SECS: u64 = 2;
+
+    let mut client_config = russh::client::Config::default();
+    client_config.window_size = 1000;
+    let (handle, _dir) = honeypot_for("unread-cap", CAP_SECS, client_config).await;
+    let channel = open_channel(&handle).await;
+    channel.request_shell(true).await.expect("shell request");
+    channel.data(NEAR_OUTPUT_CAP).await.expect("send line");
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !handle.is_closed() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("unread output kept the session alive past max_session_secs");
 }
 
 #[test]

@@ -137,7 +137,7 @@ impl MimicHandler {
         if self.password_buf.is_some() {
             return self.feed_password_byte(channel, byte, session).await;
         }
-        match self.editor.input(byte) {
+        match self.edit_line(byte) {
             Reaction::Ignore => {}
             Reaction::Write(bytes) => self.send(channel, bytes, session)?,
             Reaction::Complete => {
@@ -233,7 +233,7 @@ impl MimicHandler {
         let password = String::from_utf8_lossy(&password).into_owned();
         self.send(channel, b"\r\n".to_vec(), session)?;
 
-        let output = self.shell().resume(&password);
+        let output = off_the_reactor(|| self.shell().resume(&password));
         if self.deliver(channel, &output, session).await? {
             return Ok(true);
         }
@@ -253,6 +253,9 @@ impl MimicHandler {
         session: &mut Session,
     ) -> Result<(), russh::Error> {
         for &byte in data {
+            if self.session_expired() {
+                return Ok(());
+            }
             match byte {
                 b'\r' => {}
                 b'\n' => {
@@ -277,6 +280,9 @@ impl MimicHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), russh::Error> {
+        if self.session_expired() {
+            return Ok(());
+        }
         if !self.line_buf.is_empty() {
             let line = self.take_no_tty_line();
             if self.run_no_tty_line(channel, &line, session).await? {

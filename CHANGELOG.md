@@ -113,6 +113,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now binds its writable `StateDirectory` onto `/data` (#106).
 
 ### Security
+- Terminal input can no longer use CPU time without a limit (#141):
+  - History search (Ctrl-R) is much cheaper, shares the time limit of Tab
+    completion and runs off the async worker.
+  - Lines that are still waiting when `max_session_secs` is reached no longer
+    run, and a session that does not end by itself is dropped 5 s later.
+  - Tab completion no longer extends a line past 4096 bytes.
 - Tab completion now has a time limit of its own and runs off the async worker,
   so it can no longer tie up the CPU or hold up other sessions (#135).
 - Path lookups through symlinks now have a fixed total limit and respect the
