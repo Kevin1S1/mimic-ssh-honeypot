@@ -109,6 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now binds its writable `StateDirectory` onto `/data` (#106).
 
 ### Security
+- Tab completion now has a time limit of its own and runs off the async worker,
+  so it can no longer tie up the CPU or hold up other sessions (#135).
 - Path lookups through symlinks now have a fixed total limit and respect the
   2 s limit per line, so a single one can no longer tie up the CPU (#132).
 - `russh` updated to 0.67.1, which fixes several denial-of-service bugs (#126).
