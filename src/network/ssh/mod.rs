@@ -60,6 +60,10 @@ const SSH_EXTENDED_DATA_STDERR: u32 = 1;
 
 const HISTORY_CAPACITY: usize = 1000;
 
+// Shared by all Tabs in one packet. A limit per Tab would multiply with their
+// number.
+const MAX_COMPLETION_TIME: Duration = Duration::from_millis(500);
+
 const PTY_DEVICE: &str = "/dev/pts/0";
 
 const KERNEL_RELEASE: &str = "6.1.0-21-amd64";
@@ -100,6 +104,8 @@ struct MimicHandler {
     username: String,
 
     editor: LineEditor,
+
+    completion_time_left: Duration,
 
     shell_started: bool,
 
@@ -163,6 +169,7 @@ impl MimicHandler {
             authenticated: Arc::new(AtomicBool::new(false)),
             username: String::new(),
             editor: new_line_editor(),
+            completion_time_left: Duration::ZERO,
             shell_started: false,
             shell: None,
             vfs: None,
@@ -496,11 +503,22 @@ impl MimicHandler {
     }
 
     fn complete_current_word(&mut self) -> Vec<u8> {
+        if self.completion_time_left.is_zero() {
+            return Vec::new();
+        }
+        let started = std::time::Instant::now();
+        let deadline = started + self.completion_time_left;
+        let bytes = off_the_reactor(|| self.complete_until(deadline));
+        self.completion_time_left = self.completion_time_left.saturating_sub(started.elapsed());
+        bytes
+    }
+
+    fn complete_until(&mut self, deadline: std::time::Instant) -> Vec<u8> {
         let (word, is_command) = self.editor.current_word();
-        let completion = {
-            let shell = self.shell();
-            complete::complete(shell, &word, is_command)
-        };
+        let shell = self.shell();
+        shell.vfs.set_work_deadline(Some(deadline));
+        let completion = complete::complete(shell, &word, is_command);
+        shell.vfs.set_work_deadline(None);
         match completion {
             Completion::None => Vec::new(),
             Completion::Single {
@@ -559,9 +577,10 @@ impl MimicHandler {
     }
 }
 
-// Commands run synchronously and may take up to `Shell::MAX_LINE_TIME`. With
-// `cpus: 1.0` the runtime has a single worker, so running them on it would stop
-// the accept loop and every other session for that long.
+// Commands run synchronously and may take up to `Shell::MAX_LINE_TIME`, Tab
+// completions up to `MAX_COMPLETION_TIME`. With `cpus: 1.0` the runtime has a
+// single worker, so running them on it would stop the accept loop and every
+// other session for that long.
 fn off_the_reactor<T>(work: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::current().runtime_flavor() {
@@ -809,6 +828,7 @@ impl Handler for MimicHandler {
         let Some(rest) = self.feed_screen(channel, data, session)? else {
             return Ok(());
         };
+        self.completion_time_left = MAX_COMPLETION_TIME;
         for &byte in rest {
             if self.feed_terminal_byte(channel, byte, session).await? {
                 return Ok(());

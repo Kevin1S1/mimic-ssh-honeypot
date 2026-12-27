@@ -137,11 +137,17 @@ pub enum Completion {
 }
 
 pub fn complete(shell: &Shell, word: &str, is_command: bool) -> Completion {
-    if is_command && !word.contains('/') {
+    let completion = if is_command && !word.contains('/') {
         complete_command(shell, word)
     } else {
         complete_path(shell, word)
+    };
+    // Past the deadline entries are missing and symlinked directories look like
+    // files. Nothing at all is what a word without a match gets.
+    if shell.vfs.out_of_time() {
+        return Completion::None;
     }
+    completion
 }
 
 fn complete_command(shell: &Shell, word: &str) -> Completion {
@@ -201,6 +207,7 @@ fn complete_path(shell: &Shell, word: &str) -> Completion {
         .into_iter()
         .filter(|(name, _)| name.starts_with(base))
         .filter(|(name, _)| base.starts_with('.') || !name.starts_with('.'))
+        .take_while(|_| !shell.vfs.out_of_time())
         .map(|(name, id)| {
             let is_dir = follow_is_dir(&shell.vfs, id);
             (name, is_dir)
@@ -275,13 +282,12 @@ fn longest_common_prefix(items: &[&str]) -> String {
     };
     let mut end = first.len();
     for s in &items[1..] {
-        end = end.min(s.len());
-        while !s.as_bytes()[..end].eq(&first.as_bytes()[..end]) {
-            end -= 1;
-        }
-        if end == 0 {
-            break;
-        }
+        end = first
+            .bytes()
+            .zip(s.bytes())
+            .take(end)
+            .take_while(|(a, b)| a == b)
+            .count();
     }
 
     first[..commands::floor_char_boundary(first, end)].to_string()
@@ -290,6 +296,7 @@ fn longest_common_prefix(items: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn command_unique_completion() {
@@ -383,6 +390,87 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    fn shell_with_links(links: usize) -> Shell {
+        let mut shell = Shell::new("root", "debian");
+        shell.execute("mkdir -p /tmp/d/real; touch /tmp/d/file");
+        let dir = shell.vfs.resolve(shell.vfs.root(), "/tmp/d").unwrap();
+        shell.vfs.add_symlink(dir, "gone", "nowhere");
+        for n in 0..links {
+            shell.vfs.add_symlink(dir, &format!("link{n}"), "real");
+        }
+        shell
+    }
+
+    #[test]
+    fn only_links_to_directories_get_a_slash() {
+        let shell = shell_with_links(1);
+
+        assert_eq!(
+            complete(&shell, "/tmp/d/", false),
+            Completion::Listing(["file", "gone", "link0/", "real/"].map(String::from).into())
+        );
+        for (word, replacement, add_space) in [
+            ("/tmp/d/l", "/tmp/d/link0/", false),
+            ("/tmp/d/g", "/tmp/d/gone", true),
+        ] {
+            assert_eq!(
+                complete(&shell, word, false),
+                Completion::Single {
+                    replacement: replacement.to_string(),
+                    add_space
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_completion_out_of_time_shows_nothing() {
+        let mut shell = shell_with_links(1);
+        let words = [
+            ("/tmp/d/", false),
+            ("/tmp/d/l", false),
+            ("c", true),
+            ("whoam", true),
+        ];
+
+        shell.vfs.set_work_deadline(Some(Instant::now()));
+        for (word, is_command) in words {
+            assert_eq!(complete(&shell, word, is_command), Completion::None);
+        }
+
+        shell.vfs.set_work_deadline(None);
+        for (word, is_command) in words {
+            assert_ne!(complete(&shell, word, is_command), Completion::None);
+        }
+    }
+
+    #[test]
+    fn a_completion_cut_short_is_never_a_partial_listing() {
+        let mut shell = shell_with_links(300);
+        let whole = complete(&shell, "/tmp/d/", false);
+
+        for micros in (0..20_000).step_by(100) {
+            let deadline = Instant::now() + Duration::from_micros(micros);
+            shell.vfs.set_work_deadline(Some(deadline));
+            let shown = complete(&shell, "/tmp/d/", false);
+            assert!(
+                shown == Completion::None || shown == whole,
+                "partial result after {micros} us: {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_common_prefix_of_long_names_takes_one_pass() {
+        let half = 1024 * 1024;
+        let names = ["b", "c"].map(|end| "a".repeat(half) + &end.repeat(half));
+
+        let started = Instant::now();
+        assert_eq!(longest_common_prefix(&[&names[0], &names[1]]).len(), half);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
     }
 
     #[test]
