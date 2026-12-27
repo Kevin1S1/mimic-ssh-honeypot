@@ -26,7 +26,7 @@ use crate::network::limiter::ConnectionGuard;
 use crate::network::scp::{self, ScpSink};
 use crate::network::sftp::SftpSession;
 use crate::shell::complete::{self, Completion};
-use crate::shell::line::LineEditor;
+use crate::shell::line::{LineEditor, Reaction};
 use crate::shell::{Capture, Output, Shell};
 use crate::vfs::Vfs;
 
@@ -60,9 +60,9 @@ const SSH_EXTENDED_DATA_STDERR: u32 = 1;
 
 const HISTORY_CAPACITY: usize = 1000;
 
-// Shared by all Tabs in one packet. A limit per Tab would multiply with their
-// number.
-const MAX_COMPLETION_TIME: Duration = Duration::from_millis(500);
+// Shared by all Tabs and history searches in one packet. A limit per key would
+// multiply with their number.
+const MAX_EDITING_TIME: Duration = Duration::from_millis(500);
 
 const PTY_DEVICE: &str = "/dev/pts/0";
 
@@ -105,7 +105,7 @@ struct MimicHandler {
 
     editor: LineEditor,
 
-    completion_time_left: Duration,
+    editing_time_left: Duration,
 
     shell_started: bool,
 
@@ -169,7 +169,7 @@ impl MimicHandler {
             authenticated: Arc::new(AtomicBool::new(false)),
             username: String::new(),
             editor: new_line_editor(),
-            completion_time_left: Duration::ZERO,
+            editing_time_left: Duration::ZERO,
             shell_started: false,
             shell: None,
             vfs: None,
@@ -503,14 +503,38 @@ impl MimicHandler {
     }
 
     fn complete_current_word(&mut self) -> Vec<u8> {
-        if self.completion_time_left.is_zero() {
+        if self.editing_time_left.is_zero() {
             return Vec::new();
         }
+        self.spend_editing_time(Self::complete_until)
+    }
+
+    fn edit_line(&mut self, byte: u8) -> Reaction {
+        if !self.editor.is_searching() {
+            return self.editor.input(byte);
+        }
+        self.spend_editing_time(|handler, deadline| {
+            handler.editor.set_search_deadline(deadline);
+            handler.editor.input(byte)
+        })
+    }
+
+    fn spend_editing_time<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self, std::time::Instant) -> T,
+    ) -> T {
         let started = std::time::Instant::now();
-        let deadline = started + self.completion_time_left;
-        let bytes = off_the_reactor(|| self.complete_until(deadline));
-        self.completion_time_left = self.completion_time_left.saturating_sub(started.elapsed());
-        bytes
+        let deadline = started + self.editing_time_left;
+        if self.editing_time_left.is_zero() {
+            return work(self, deadline);
+        }
+        let result = off_the_reactor(|| work(self, deadline));
+        self.editing_time_left = self.editing_time_left.saturating_sub(started.elapsed());
+        result
+    }
+
+    fn session_expired(&self) -> bool {
+        tokio::time::Instant::now() >= self.session_deadline
     }
 
     fn complete_until(&mut self, deadline: std::time::Instant) -> Vec<u8> {
@@ -578,9 +602,9 @@ impl MimicHandler {
 }
 
 // Commands run synchronously and may take up to `Shell::MAX_LINE_TIME`, Tab
-// completions up to `MAX_COMPLETION_TIME`. With `cpus: 1.0` the runtime has a
-// single worker, so running them on it would stop the accept loop and every
-// other session for that long.
+// completions and history searches up to `MAX_EDITING_TIME`. With `cpus: 1.0`
+// the runtime has a single worker, so running them on it would stop the accept
+// loop and every other session for that long.
 fn off_the_reactor<T>(work: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::current().runtime_flavor() {
@@ -828,8 +852,11 @@ impl Handler for MimicHandler {
         let Some(rest) = self.feed_screen(channel, data, session)? else {
             return Ok(());
         };
-        self.completion_time_left = MAX_COMPLETION_TIME;
+        self.editing_time_left = MAX_EDITING_TIME;
         for &byte in rest {
+            if self.session_expired() {
+                return Ok(());
+            }
             if self.feed_terminal_byte(channel, byte, session).await? {
                 return Ok(());
             }

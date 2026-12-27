@@ -18,6 +18,8 @@ use tokio::time::Instant;
 
 pub(super) const LOGIN_GRACE: Duration = Duration::from_secs(120);
 
+const DISCONNECT_GRACE: Duration = Duration::from_secs(5);
+
 pub async fn serve(config: Arc<Config>) -> Result<()> {
     let host_keys = crate::network::hostkey::load_or_create(&config.host_key_dir)?;
 
@@ -83,13 +85,7 @@ pub async fn serve(config: Arc<Config>) -> Result<()> {
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::new(config.listen_addr, config.port));
         let handler = MimicHandler::new(&shared, session_id, peer, local, guard);
-        let deadlines = SessionDeadlines::starting_now(config.max_session_secs);
-        tokio::spawn(run_session(
-            Arc::clone(&server_config),
-            stream,
-            handler,
-            deadlines,
-        ));
+        tokio::spawn(run_session(Arc::clone(&server_config), stream, handler));
     }
 }
 
@@ -108,26 +104,20 @@ pub(super) struct SessionDeadlines {
     session: Instant,
 }
 
-impl SessionDeadlines {
-    fn starting_now(max_session_secs: u64) -> Self {
-        let now = Instant::now();
-        Self {
-            login: now + LOGIN_GRACE,
-            session: now + Duration::from_secs(max_session_secs),
-        }
-    }
-}
-
 pub(super) async fn run_session(
     server_config: Arc<ServerConfig>,
     stream: TcpStream,
     handler: MimicHandler,
-    deadlines: SessionDeadlines,
 ) {
     let (session_id, peer) = (handler.session_id, handler.peer);
+    let deadlines = SessionDeadlines {
+        login: Instant::now() + LOGIN_GRACE,
+        session: handler.session_deadline,
+    };
     let authenticated = Arc::clone(&handler.authenticated);
     let stream = BannerTap::new(stream, session_id, peer);
-    let session = match russh::server::run_stream(server_config, stream, handler).await {
+    let (handle, session) = match russh::server::start_stream(server_config, stream, handler).await
+    {
         Ok(session) => session,
         Err(err) => {
             tracing::debug!(
@@ -139,21 +129,26 @@ pub(super) async fn run_session(
         }
     };
 
-    let watchdog = tokio::spawn(enforce_deadlines(
-        session.handle(),
-        authenticated,
-        deadlines,
-        session_id,
-        peer,
-    ));
-    if let Err(err) = session.await {
-        tracing::debug!(
-            event = "session_error",
-            session_id,
-            error = %err,
-        );
+    // russh does not act on the disconnect while the peer leaves output unread,
+    // and then waits for the peer to close. The abort drops the session and the
+    // connection slot with it. The session needs a task of its own: in this one,
+    // a steady stream of packets could keep the watchdog from running.
+    let mut session = tokio::spawn(session);
+    tokio::select! {
+        result = &mut session => {
+            let ended = result.map_err(anyhow::Error::from);
+            if let Err(err) = ended.and_then(|ended| Ok(ended?)) {
+                tracing::debug!(
+                    event = "session_error",
+                    session_id,
+                    error = %err,
+                );
+            }
+        }
+        () = enforce_deadlines(handle, authenticated, deadlines, session_id, peer) => {
+            session.abort();
+        }
     }
-    watchdog.abort();
 }
 
 pub(super) async fn enforce_deadlines(
@@ -170,9 +165,10 @@ pub(super) async fn enforce_deadlines(
     } else {
         event::login_timeout(session_id, peer);
     }
-    let _ = handle
-        .disconnect(Disconnect::ByApplication, String::new(), String::new())
-        .await;
+    let dropped_at = Instant::now() + DISCONNECT_GRACE;
+    let goodbye = handle.disconnect(Disconnect::ByApplication, String::new(), String::new());
+    let _ = tokio::time::timeout_at(dropped_at, goodbye).await;
+    tokio::time::sleep_until(dropped_at).await;
 }
 
 // sshd names the same methods, in this order, in every rejection.

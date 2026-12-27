@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::time::Instant;
 
 const ESC: u8 = 0x1b;
 
@@ -45,6 +46,7 @@ pub struct LineEditor {
     esc: Esc,
     csi_params: Vec<u8>,
     search: Option<Search>,
+    search_deadline: Option<Instant>,
     max_line: usize,
     max_history: usize,
 }
@@ -62,6 +64,7 @@ impl LineEditor {
             esc: Esc::None,
             csi_params: Vec::new(),
             search: None,
+            search_deadline: None,
             max_line,
             max_history,
         }
@@ -69,6 +72,14 @@ impl LineEditor {
 
     pub fn set_prompt(&mut self, prompt: &str) {
         self.prompt = prompt.as_bytes().to_vec();
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.search.is_some()
+    }
+
+    pub fn set_search_deadline(&mut self, deadline: Instant) {
+        self.search_deadline = Some(deadline);
     }
 
     pub fn render(&self) -> Vec<u8> {
@@ -84,6 +95,9 @@ impl LineEditor {
 
     pub fn apply_completion(&mut self, replacement: &str, add_space: bool) -> Vec<u8> {
         let start = self.word_start();
+        if start + replacement.len() + usize::from(add_space) > self.max_line {
+            return Vec::new();
+        }
         let mut tail = self.buf.split_off(self.cursor);
         self.buf.truncate(start);
         self.buf.extend_from_slice(replacement.as_bytes());
@@ -91,7 +105,7 @@ impl LineEditor {
             self.buf.push(b' ');
         }
         if self.buf.len() + tail.len() > self.max_line {
-            let mut keep = self.max_line.saturating_sub(self.buf.len());
+            let mut keep = self.max_line - self.buf.len();
             while keep > 0 && is_continuation(tail[keep]) {
                 keep -= 1;
             }
@@ -273,10 +287,21 @@ impl LineEditor {
         if query.is_empty() {
             return None;
         }
+        // Not UTF-8 while the last bytes of a character are still to come.
+        let text = std::str::from_utf8(query).ok();
         let upper = before.min(self.history.len());
         (0..upper)
             .rev()
-            .find(|&i| contains(self.history[i].as_bytes(), query))
+            .take_while(|_| !self.search_out_of_time())
+            .find(|&i| match text {
+                Some(text) => self.history[i].contains(text),
+                None => contains(self.history[i].as_bytes(), query),
+            })
+    }
+
+    fn search_out_of_time(&self) -> bool {
+        self.search_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     fn accept_search(&mut self) {
@@ -547,9 +572,6 @@ pub(crate) fn is_continuation(b: u8) -> bool {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return needle.is_empty();
-    }
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
@@ -686,6 +708,80 @@ mod tests {
         feed_no_submit(&mut e, b"hist");
         e.input(0x07);
         assert_eq!(feed(&mut e, b"\r").as_deref(), Some("abc"));
+    }
+
+    fn search_view(e: &mut LineEditor, keys: &[u8]) -> String {
+        let mut shown = Vec::new();
+        for &key in keys {
+            match e.input(key) {
+                Reaction::Write(bytes) => shown = bytes,
+                other => panic!("unexpected reaction: {other:?}"),
+            }
+        }
+        String::from_utf8(shown).expect("whole characters")
+    }
+
+    fn searching(query: &str, matched: &str) -> String {
+        format!("\r(reverse-i-search)`{query}': {matched}\x1b[K")
+    }
+
+    #[test]
+    fn reverse_search_shows_the_newest_match_for_every_key() {
+        let mut e = editor();
+        feed(&mut e, b"cat one\rcat two\rls cat\rpwd\r");
+
+        for (keys, query, matched) in [
+            (&b"\x12"[..], "", ""),
+            (b"c", "c", "ls cat"),
+            (b"at", "cat", "ls cat"),
+            (b"\x12", "cat", "cat two"),
+            (b"\x12", "cat", "cat one"),
+            (b"\x12", "cat", "cat one"),
+            (b" ", "cat ", "cat two"),
+            (b"o", "cat o", "cat one"),
+            (b"x", "cat ox", ""),
+            (b"\x12", "cat ox", ""),
+            (b"\x7f", "cat o", "cat one"),
+            (b"\x7f\x7f", "cat", "ls cat"),
+        ] {
+            assert_eq!(search_view(&mut e, keys), searching(query, matched));
+        }
+    }
+
+    #[test]
+    fn reverse_search_matches_a_character_that_is_still_arriving() {
+        let mut e = editor();
+        feed(&mut e, "echo é\recho è\rls\r".as_bytes());
+        let [lead, last] = <[u8; 2]>::try_from("é".as_bytes()).unwrap();
+
+        e.input(0x12);
+        assert!(matches!(e.input(lead), Reaction::Write(_)));
+        assert_eq!(e.search.as_ref().unwrap().matched, Some(1));
+        assert_eq!(search_view(&mut e, &[last]), searching("é", "echo é"));
+    }
+
+    #[test]
+    fn enter_after_a_failed_search_submits_the_line_being_typed() {
+        let mut e = editor();
+        feed(&mut e, b"history\rpwd\x12zz");
+        assert_eq!(feed(&mut e, b"\r").as_deref(), Some("pwd"));
+    }
+
+    #[test]
+    fn a_search_out_of_time_looks_like_one_without_a_match() {
+        let mut e = editor();
+        feed(&mut e, b"cat one\rcat two\rpwd\x12cat");
+
+        e.set_search_deadline(Instant::now());
+        for (keys, query, matched) in [
+            (&b"\x12"[..], "cat", "cat two"),
+            (b" ", "cat ", ""),
+            (b"\x12", "cat ", ""),
+            (b"\x7f", "cat", ""),
+        ] {
+            assert_eq!(search_view(&mut e, keys), searching(query, matched));
+        }
+        assert_eq!(feed(&mut e, b"\r").as_deref(), Some("pwd"));
     }
 
     #[test]
@@ -832,6 +928,22 @@ mod tests {
     fn yank_with_nothing_killed_does_nothing() {
         let mut e = editor();
         assert_eq!(e.input(0x19), Reaction::Ignore);
+    }
+
+    #[test]
+    fn a_completion_that_does_not_fit_changes_nothing() {
+        for (replacement, add_space, line) in [
+            ("abcdef", true, "x abcdef "),
+            ("abcdefg", false, "x abcdefg"),
+            ("abcdefg", true, "x ab"),
+            ("abcdefgh", false, "x ab"),
+        ] {
+            let mut e = LineEditor::new(9, 10);
+            feed(&mut e, b"x ab");
+            let shown = e.apply_completion(replacement, add_space);
+            assert_eq!(shown.is_empty(), line == "x ab");
+            assert_eq!(feed(&mut e, b"\r").as_deref(), Some(line));
+        }
     }
 
     #[test]
