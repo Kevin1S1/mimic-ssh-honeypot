@@ -183,14 +183,9 @@ Any change that would weaken one of these invariants must be rejected — securi
 
 ---
 
-### Known / accepted dependency advisories
+### Dependency advisories
 
-Security is a process: CI runs `cargo audit` and `cargo deny` on every push and weekly. Two advisories are **explicitly accepted** because they cannot break the invariants above. They are documented here and in `.cargo/audit.toml` (the `rsa` one also in `deny.toml`); any *new* advisory still fails CI.
-
-| Advisory | Crate | Severity | Why accepted | Mitigation / fix |
-|---|---|---|---|---|
-| [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071) | `rsa` | Medium (5.9) | Marvin timing sidechannel. Worst case is recovery of the SSH **host key**, which only allows *impersonating* the honeypot — harmless for a sacrificial decoy and **no escape** to the host. | **No fixed version exists** upstream. Accepted; revisit if a patched `rsa` ships. |
-| [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) | `chrono` | Unmaintained (informational) | Listed in `Cargo.lock` only as a `wasm32`-only dependency of `russh-util`; it is **never compiled** into MIMIC on any supported target. | No fixed version exists. Accepted; revisit if `russh` drops it or MIMIC ever builds for `wasm32`. |
+CI runs `cargo audit` and `cargo deny` on every push and weekly, and fails on any advisory for a dependency. No advisory is currently accepted as an exception.
 
 ---
 
@@ -212,7 +207,7 @@ To report:
 I am primarily interested in vulnerabilities that lead to:
 - Remote Code Execution (RCE) on the host system or Docker container.
 - Real filesystem access (reading or writing files outside the `quarantine` directory).
-- Denial of Service (DoS) attacks that crash the honeypot or exhaust host resources despite the built-in limits (excluding the explicitly accepted advisory documented above).
+- Denial of Service (DoS) attacks that crash the honeypot or exhaust host resources despite the built-in limits.
 - Information leaks about the real host system.
 
 Please note that "vulnerabilities" affecting the *emulated* shell (e.g., a bug in the fake `ls` command that causes it to behave weirdly) are generally considered standard bugs unless they can be leveraged to escape the sandbox.

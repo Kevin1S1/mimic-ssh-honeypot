@@ -79,7 +79,10 @@ lines is logged as a `command` event with `source: script`.
 An uploaded ELF binary that is executable exits 0 without output, as a dropper
 that goes to the background would. It is never run. Other binary data that is
 started by its path (`./x`) fails with `Exec format error`, including the
-placeholder files `wget` and `curl` leave.
+placeholder files `wget` and `curl` leave. `sh` and `bash` do not run binary data
+as command lines either. They answer as on Debian: `bash x` with
+`cannot execute binary file`, `sh x` and a pipe into either shell with a syntax
+error.
 
 Files live as long as the connection: what one channel uploads or writes is there
 for the next one. Working directory, environment and `su` start over with each

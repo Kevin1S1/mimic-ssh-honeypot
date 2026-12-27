@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into shared helpers (#96, #105).
 
 ### Fixed
+- `sh` and `bash` ran the random bytes of a file left by `wget` or `curl` as
+  command lines. They now refuse binary data as on Debian 12 (#137).
+- A malformed arithmetic expansion could end the session of the client that
+  typed it (#137).
 - Shell basics that failed on the first commands of common droppers (#122):
   - Commands work by path (`/bin/ls`, `/bin/busybox wget`), and an executable
     script runs as `./x.sh`. Both were `command not found`.
@@ -182,9 +186,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `russh` 0.65.0 fixes a pre-authentication stack overflow from nested OpenSSH
   certificates (GHSA-3hm4-p7h4-rvwp) and a channel stall when a peer declares a
   zero maximum packet size (GHSA-fw5c-8223-6h42).
-- RUSTSEC-2026-0543 (`chrono` unmaintained) is accepted and documented in
-  `SECURITY.md`: `chrono` is only a `wasm32` dependency of `russh-util` and is
-  never compiled into MIMIC.
+- No security advisory is accepted as an exception any more (#137): `rsa` 0.10.0
+  fixes RUSTSEC-2023-0071.
 
 ## [0.6.0] - 2026-08-30
 

@@ -102,7 +102,6 @@ fn backtick_at(bytes: &[u8], start: usize) -> Option<Substitution> {
 }
 
 fn dollar_paren_at(bytes: &[u8], start: usize) -> Option<Substitution> {
-    let arithmetic = bytes.get(start + 2) == Some(&b'(');
     let mut depth = 0usize;
     let mut quotes = Quotes::default();
 
@@ -115,6 +114,7 @@ fn dollar_paren_at(bytes: &[u8], start: usize) -> Option<Substitution> {
             b')' => {
                 depth -= 1;
                 if depth == 0 {
+                    let arithmetic = bytes[start..].starts_with(b"$((") && bytes[j - 1] == b')';
                     let body = if arithmetic {
                         (start + 3, j - 1)
                     } else {

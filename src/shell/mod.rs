@@ -598,6 +598,22 @@ mod tests {
     }
 
     #[test]
+    fn arithmetic_needs_both_closing_parentheses() {
+        let mut shell = Shell::new("root", "debian");
+        for line in [
+            "echo $((a)é)",
+            "echo $((1)✓)",
+            "echo \"$((é)é)\"",
+            "echo $((1) )",
+        ] {
+            let out = shell.execute(line);
+            assert_eq!(out.stdout, "\n", "{line}");
+            assert!(out.stderr.ends_with(": command not found\n"), "{line}");
+        }
+        assert_eq!(shell.execute("echo $((é))").text, "0\n");
+    }
+
+    #[test]
     fn arithmetic_expansion_evaluates_the_expression() {
         let mut shell = Shell::new("root", "debian");
         assert_eq!(shell.execute("echo $((2+3*4))").text, "14\n");
