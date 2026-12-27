@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into shared helpers (#96, #105).
 
 ### Fixed
+- A malformed arithmetic expansion could end the session of the client that
+  typed it (#137).
 - Shell basics that failed on the first commands of common droppers (#122):
   - Commands work by path (`/bin/ls`, `/bin/busybox wget`), and an executable
     script runs as `./x.sh`. Both were `command not found`.
