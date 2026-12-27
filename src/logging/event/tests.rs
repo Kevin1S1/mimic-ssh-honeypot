@@ -2,7 +2,8 @@ use super::*;
 use crate::logging::build_subscriber;
 use serde_json::Value;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use tracing::Dispatch;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::EnvFilter;
 
@@ -31,7 +32,13 @@ impl<'a> MakeWriter<'a> for BufferWriter {
     }
 }
 
+// While only one dispatcher exists, tracing caches a new callsite's interest from the thread that
+// hits it first, so a thread without a subscriber would switch that event off for every capture.
+static SECOND_DISPATCHER: LazyLock<Dispatch> =
+    LazyLock::new(|| Dispatch::new(build_subscriber(EnvFilter::new("off"), io::sink)));
+
 fn capture(body: impl FnOnce()) -> (String, Vec<Value>) {
+    LazyLock::force(&SECOND_DISPATCHER);
     let buffer = BufferWriter::default();
     let subscriber = build_subscriber(EnvFilter::new("info"), buffer.clone());
 
@@ -88,6 +95,18 @@ fn each_event_is_one_valid_json_line_with_expected_fields() {
     assert_eq!(closed["event"], "connection_closed");
     assert_eq!(closed["session_id"], 1);
     assert_eq!(closed["sensor_name"], "mimic");
+}
+
+#[test]
+fn an_event_first_logged_on_a_thread_without_a_subscriber_is_still_captured() {
+    let probe = || tracing::info!(event = "probe");
+    let (_, events) = capture(|| {
+        std::thread::scope(|scope| {
+            scope.spawn(probe);
+        });
+        probe();
+    });
+    assert_eq!(events.len(), 1);
 }
 
 #[test]
