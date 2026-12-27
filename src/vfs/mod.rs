@@ -63,9 +63,9 @@ impl Vfs {
         self.work_deadline = deadline;
     }
 
-    /// Whether the line being run has used up its time. Checked where the work
-    /// scales with attacker input: every dispatch, file read, directory walk and
-    /// symlink followed.
+    /// Whether the line or Tab completion being run has used up its time.
+    /// Checked where the work scales with attacker input: every dispatch, file
+    /// read, directory walk and symlink followed.
     pub fn out_of_time(&self) -> bool {
         self.work_deadline
             .is_some_and(|deadline| Instant::now() >= deadline)

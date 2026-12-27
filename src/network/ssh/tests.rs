@@ -656,6 +656,69 @@ async fn a_shell_without_a_pty_runs_no_line_editor() {
     assert_eq!(status, Some(2), "missing exit status");
 }
 
+fn handler_typing(line: &str, completion_time_left: Duration) -> MimicHandler {
+    let mut handler = handler_with(Config::default(), Arc::default());
+    for byte in line.bytes() {
+        handler.editor.input(byte);
+    }
+    handler.completion_time_left = completion_time_left;
+    handler
+}
+
+#[tokio::test]
+async fn tabs_in_one_packet_share_their_time() {
+    let mut handler = handler_typing("ls /etc/", Duration::from_millis(50));
+
+    let shown = (0..1_000_000)
+        .take_while(|_| !handler.complete_current_word().is_empty())
+        .count();
+    assert!(shown < 1_000_000, "the time never ran out");
+    assert!(handler.complete_current_word().is_empty());
+
+    handler.completion_time_left = Duration::from_secs(60);
+    assert!(!handler.complete_current_word().is_empty());
+}
+
+#[tokio::test]
+async fn a_completion_leaves_no_deadline_behind() {
+    for time in [Duration::from_nanos(1), MAX_COMPLETION_TIME] {
+        let mut handler = handler_typing("ls /etc/", time);
+        handler.complete_current_word();
+        std::thread::sleep(time);
+        assert!(!handler.shell().vfs.out_of_time());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_completion_does_not_hold_up_other_tasks() {
+    let session = tokio::spawn(async {
+        let mut handler = handler_typing("ls /etc/", MAX_COMPLETION_TIME);
+        let other = tokio::spawn(async {});
+        let started = Instant::now();
+        while !other.is_finished() && started.elapsed() < Duration::from_secs(20) {
+            handler.completion_time_left = MAX_COMPLETION_TIME;
+            handler.complete_current_word();
+        }
+        other.is_finished()
+    });
+    assert!(session.await.expect("session task"), "the worker was held");
+}
+
+#[tokio::test]
+async fn tab_completes_in_every_packet() {
+    let (_handle, mut channel, _dir) = shell_session("tab-packets").await;
+    read_for(&mut channel, Duration::from_millis(300)).await;
+
+    for (typed, completed) in [
+        (&b"cat /etc/os-rel\t"[..], "cat /etc/os-release "),
+        (b"/ho\t", "cat /etc/os-release /home/"),
+    ] {
+        channel.data(typed).await.expect("send keys");
+        let out = read_text(&mut channel, Duration::from_millis(500)).await;
+        assert!(out.contains(completed), "not completed: {out:?}");
+    }
+}
+
 const NEAR_OUTPUT_CAP: &[u8] = b"seq 1 150000\n";
 
 async fn output_of_one_capped_command(tag: &str) -> usize {
