@@ -3,12 +3,14 @@ use crate::shell::{Capture, Shell};
 use crate::vfs::snapshot::{USR_BIN, USR_SBIN};
 
 pub(super) const MAX_SCRIPT_LINES: usize = 4096;
+const BINARY_SAMPLE_CHARS: usize = 80;
 
 const SSH_PORT: u16 = 22;
 
 const NOT_FOUND_STATUS: i32 = 127;
 const CANNOT_EXECUTE_STATUS: i32 = 126;
 const ELF_MAGIC: &[u8] = b"\x7fELF";
+const SYNTAX_ERROR_STATUS: i32 = 2;
 const SHELL_NAMES: &[&str] = &["sh", "bash", "dash", "ash"];
 
 const BUSYBOX_USAGE: &str = "\
@@ -24,7 +26,69 @@ Usage: busybox [function [arguments]...]
    or: function [arguments]...
 ";
 
-pub fn shell_cmd(shell: &mut Shell, args: &[String]) -> CommandResult {
+#[derive(Clone, Copy)]
+enum Program {
+    Bash,
+    // Debian's `sh`.
+    Dash,
+}
+
+impl Program {
+    fn refuse_binary_file(self, path: &str) -> CommandResult {
+        match self {
+            Program::Bash => CommandResult::err(
+                format!("{path}: {path}: cannot execute binary file\n"),
+                CANNOT_EXECUTE_STATUS,
+            ),
+            Program::Dash => dash_syntax_error(path),
+        }
+    }
+
+    // bash looks for binary data only in files. From a pipe it fails to parse it.
+    fn refuse_binary_stdin(self, text: &str) -> CommandResult {
+        match self {
+            Program::Bash => {
+                let line = text.lines().next().unwrap_or_default();
+                CommandResult::err(
+                    format!(
+                        "bash: line 1: syntax error near unexpected token `)'\n\
+                         bash: line 1: `{line}'\n"
+                    ),
+                    SYNTAX_ERROR_STATUS,
+                )
+            }
+            Program::Dash => dash_syntax_error("sh"),
+        }
+    }
+}
+
+// dash has no check for binary data. This is its most common answer to random bytes.
+fn dash_syntax_error(name: &str) -> CommandResult {
+    CommandResult::err(
+        format!("{name}: 1: Syntax error: \")\" unexpected\n"),
+        SYNTAX_ERROR_STATUS,
+    )
+}
+
+/// Only the start counts, and nothing after a `#!` line: a self-extracting
+/// script carries its payload behind the commands.
+fn is_binary(text: &str) -> bool {
+    !text.starts_with("#!")
+        && text
+            .chars()
+            .take(BINARY_SAMPLE_CHARS)
+            .any(|c| c.is_ascii_control() && !matches!(c, '\x07'..='\r' | '\x1b'))
+}
+
+pub fn bash(shell: &mut Shell, args: &[String]) -> CommandResult {
+    run_shell(shell, Program::Bash, args)
+}
+
+pub fn sh(shell: &mut Shell, args: &[String]) -> CommandResult {
+    run_shell(shell, Program::Dash, args)
+}
+
+fn run_shell(shell: &mut Shell, program: Program, args: &[String]) -> CommandResult {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -36,11 +100,12 @@ pub fn shell_cmd(shell: &mut Shell, args: &[String]) -> CommandResult {
             }
 
             other if other.starts_with('-') => {}
-            script => return run_script_file(shell, script),
+            script => return run_script_file(shell, program, script),
         }
     }
 
     match shell.stdin.clone() {
+        Some(text) if is_binary(&text) => program.refuse_binary_stdin(&text),
         Some(text) if !text.trim().is_empty() => run_script(shell, &text),
         _ => CommandResult::ok(""),
     }
@@ -117,7 +182,7 @@ pub fn busybox(shell: &mut Shell, args: &[String]) -> CommandResult {
     dispatch(shell, args)
 }
 
-fn run_script_file(shell: &mut Shell, path: &str) -> CommandResult {
+fn run_script_file(shell: &mut Shell, program: Program, path: &str) -> CommandResult {
     let Some(id) = shell.vfs.resolve(shell.cwd, path) else {
         return CommandResult::err(format!("bash: {path}: No such file or directory\n"), 127);
     };
@@ -125,6 +190,9 @@ fn run_script_file(shell: &mut Shell, path: &str) -> CommandResult {
         return CommandResult::err(format!("bash: {path}: Is a directory\n"), 126);
     };
     let text = String::from_utf8_lossy(&bytes).into_owned();
+    if is_binary(&text) {
+        return program.refuse_binary_file(path);
+    }
     run_script(shell, &text)
 }
 
