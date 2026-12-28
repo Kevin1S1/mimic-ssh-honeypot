@@ -1523,6 +1523,20 @@ async fn sftp_requests_do_not_hold_up_other_tasks() {
     assert!(session.await.expect("session task"), "the worker was held");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn scp_data_does_not_hold_up_other_tasks() {
+    let session = tokio::spawn(async {
+        let mut handler = handler_with(Config::default(), Arc::default());
+        let other = tokio::spawn(async {});
+        let started = Instant::now();
+        while !other.is_finished() && started.elapsed() < Duration::from_secs(20) {
+            handler.run_scp(b"E\n");
+        }
+        other.is_finished()
+    });
+    assert!(session.await.expect("session task"), "the worker was held");
+}
+
 async fn sftp_session(
     tag: &str,
     sftp_packet_time: Duration,

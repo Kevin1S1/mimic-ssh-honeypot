@@ -113,8 +113,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now binds its writable `StateDirectory` onto `/data` (#106).
 
 ### Security
-- Limits for `vi` input and for SFTP requests sent in one packet, which a
-  logged-in client could use to fill memory or hold up other sessions (#ISSUE):
+- Limits for `vi` input and for SFTP requests, which a logged-in client could
+  use to fill memory or hold up other sessions (#ISSUE):
   - The command line that `vi` opens with `:` is limited to 4096 bytes. It grew
     without a limit.
   - The SFTP requests in one packet share a time limit of 2 s and run off the
@@ -123,6 +123,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the sensor hold many uploads of up to `max_upload_bytes` in memory.
   - SFTP requests are answered without waiting for more input when the replies
     to one packet pass 1 MiB. Past 8 MiB the channel is closed.
+  - Open SFTP directory listings may hold 16 MiB per session. Every open handle
+    kept its own copy of all names, which was not counted anywhere.
+  - SCP uploads are hashed and stored off the async worker.
   - Data that arrives on a channel the sensor has already closed no longer runs
     as shell input.
 - Terminal input can no longer use CPU time without a limit (#141):

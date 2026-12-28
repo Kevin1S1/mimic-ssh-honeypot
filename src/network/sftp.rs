@@ -46,6 +46,10 @@ const SSH_FXF_WRITE: u32 = 0x00000002;
 const MAX_SFTP_PACKET_LEN: usize = 256 * 1024;
 const MAX_SFTP_HANDLES: usize = 64;
 
+// Not part of the `max_upload_bytes` budget, which may be configured too small
+// for an ordinary listing.
+const MAX_OPEN_LISTING_BYTES: usize = 16 * 1024 * 1024;
+
 const SFTP_SESSION_BUFFER_MULTIPLIER: u64 = 2;
 
 const MAX_SFTP_BATCH_RESPONSE: usize = 1024 * 1024;
@@ -81,10 +85,17 @@ pub struct SftpBatch {
     pub requests_left: bool,
 }
 
+type DirEntry = (String, String, Metadata, u64);
+
+fn held_bytes((name, long_name, ..): &DirEntry) -> usize {
+    size_of::<DirEntry>() + name.capacity() + long_name.capacity()
+}
+
 enum SftpHandle {
     Dir {
-        entries: Vec<(String, String, Metadata, u64)>,
+        entries: Vec<DirEntry>,
         offset: usize,
+        bytes: usize,
     },
     ReadFile {
         data: Vec<u8>,
@@ -141,6 +152,16 @@ impl SftpSession {
         max_upload_bytes
             .saturating_mul(SFTP_SESSION_BUFFER_MULTIPLIER)
             .min(usize::MAX as u64) as usize
+    }
+
+    fn open_listing_bytes(&self) -> usize {
+        self.handles
+            .values()
+            .map(|handle| match handle {
+                SftpHandle::Dir { bytes, .. } => *bytes,
+                _ => 0,
+            })
+            .sum()
     }
 
     fn can_buffer(&self, extra: usize, max_upload_bytes: u64) -> bool {
@@ -362,7 +383,10 @@ impl SftpSession {
                         let dotdot_long = format_dir_entry("..", &parent_meta, 4096, None);
                         entries.push(("..".to_string(), dotdot_long, parent_meta, 4096));
 
+                        let already_open = self.open_listing_bytes();
+                        let mut bytes = entries.iter().map(held_bytes).sum::<usize>();
                         if let Some(child_list) = shell.vfs.entries(dir_id) {
+                            entries.reserve_exact(child_list.len());
                             for (c_name, c_id) in child_list {
                                 let c_node = shell.vfs.node(c_id);
                                 let c_size = crate::commands::fs::node_size(c_node);
@@ -373,13 +397,25 @@ impl SftpSession {
                                     None
                                 };
                                 let long = format_dir_entry(&c_name, &c_meta, c_size, target);
-                                entries.push((c_name, long, c_meta, c_size));
+                                let entry = (c_name, long, c_meta, c_size);
+                                bytes += held_bytes(&entry);
+                                if already_open + bytes > MAX_OPEN_LISTING_BYTES {
+                                    put_status(out, id, SSH_FX_FAILURE, "Too many open handles");
+                                    return;
+                                }
+                                entries.push(entry);
                             }
                         }
 
                         let handle_bytes = self.alloc_handle();
-                        self.handles
-                            .insert(handle_bytes.clone(), SftpHandle::Dir { entries, offset: 0 });
+                        self.handles.insert(
+                            handle_bytes.clone(),
+                            SftpHandle::Dir {
+                                entries,
+                                offset: 0,
+                                bytes,
+                            },
+                        );
                         put_handle(out, id, &handle_bytes);
                     } else {
                         put_status(out, id, SSH_FX_FAILURE, "Not a directory");
@@ -393,7 +429,10 @@ impl SftpSession {
                     put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
                     return;
                 };
-                if let Some(SftpHandle::Dir { entries, offset }) = self.handles.get_mut(handle) {
+                if let Some(SftpHandle::Dir {
+                    entries, offset, ..
+                }) = self.handles.get_mut(handle)
+                {
                     if *offset >= entries.len() {
                         put_status(out, id, SSH_FX_EOF, "End of file");
                     } else {
@@ -1624,5 +1663,82 @@ mod tests {
         let batch = session.run_requests(&[], &mut shell, 1024, Instant::now());
         assert!(!batch.requests_left);
         assert!(session.buf.is_empty());
+    }
+
+    fn shell_with_dir(entries: usize, name_len: usize) -> Shell {
+        let mut shell = test_shell();
+        let dir = shell.vfs.mkdir_p("/srv/d", 0o755, 0, 0).expect("dir");
+        for i in 0..entries {
+            let name = format!("{i:0>name_len$}");
+            if shell.vfs.mkdir(dir, &name, 0o755, 0, 0) == dir {
+                break;
+            }
+        }
+        shell
+    }
+
+    fn open_dir(session: &mut SftpSession, shell: &mut Shell) -> bool {
+        let packet = make_pkt(SSH_FXP_OPENDIR, |p| {
+            put_u32(p, 1);
+            put_str(p, "/srv/d");
+        });
+        let (reply, _) = session.feed(&packet, shell, 1);
+        reply[4] == SSH_FXP_HANDLE
+    }
+
+    fn close(session: &mut SftpSession, shell: &mut Shell, handle: u32) {
+        let packet = make_pkt(SSH_FXP_CLOSE, |p| {
+            put_u32(p, 1);
+            put_bytes(p, &handle.to_be_bytes());
+        });
+        session.feed(&packet, shell, 1);
+    }
+
+    #[test]
+    fn open_directory_listings_share_a_memory_limit() {
+        let mut shell = shell_with_dir(40, 50 * 1024);
+        let mut session = SftpSession::new();
+        let opened = (0..MAX_SFTP_HANDLES)
+            .take_while(|_| open_dir(&mut session, &mut shell))
+            .count();
+
+        let copied: usize = session
+            .handles
+            .values()
+            .map(|handle| match handle {
+                SftpHandle::Dir { entries, .. } => {
+                    entries.iter().map(|e| e.0.len() + e.1.len()).sum()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert!(opened > 0);
+        assert!(copied <= MAX_OPEN_LISTING_BYTES, "{copied} bytes held");
+    }
+
+    #[test]
+    fn closing_a_directory_listing_frees_its_share_of_the_limit() {
+        let mut shell = shell_with_dir(40, 50 * 1024);
+        let mut session = SftpSession::new();
+        let opened = (0..MAX_SFTP_HANDLES)
+            .take_while(|_| open_dir(&mut session, &mut shell))
+            .count();
+        assert!(opened < MAX_SFTP_HANDLES, "the limit was never reached");
+
+        close(&mut session, &mut shell, 1);
+        assert!(open_dir(&mut session, &mut shell));
+        assert!(!open_dir(&mut session, &mut shell));
+    }
+
+    #[test]
+    fn a_full_directory_can_be_listed_several_times_at_once() {
+        for (name_len, listings) in [(20, 16), (255, 4)] {
+            let mut shell = shell_with_dir(2_000, name_len);
+            assert!(shell.vfs.is_full(shell.vfs.root()));
+            let mut session = SftpSession::new();
+            for listing in 1..=listings {
+                assert!(open_dir(&mut session, &mut shell), "listing {listing}");
+            }
+        }
     }
 }

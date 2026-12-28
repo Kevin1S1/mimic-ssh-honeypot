@@ -609,7 +609,8 @@ impl MimicHandler {
 
 // Commands run synchronously and may take up to `Shell::MAX_LINE_TIME`, Tab
 // completions and history searches up to `MAX_EDITING_TIME`, the SFTP requests
-// of one packet up to `MAX_SFTP_PACKET_TIME`. With `cpus: 1.0`
+// of one packet up to `MAX_SFTP_PACKET_TIME`, and SCP uploads are hashed and
+// written to disk. With `cpus: 1.0`
 // the runtime has a single worker, so running them on it would stop the accept
 // loop and every other session for that long.
 fn off_the_reactor<T>(work: impl FnOnce() -> T) -> T {

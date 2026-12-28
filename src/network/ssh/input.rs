@@ -155,11 +155,18 @@ impl MimicHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), russh::Error> {
-        let (acks, files) = self.scp.as_mut().expect("scp active").feed(data);
-        for file in files {
-            self.store_upload(file);
-        }
+        let acks = self.run_scp(data);
         self.send(channel, acks, session)
+    }
+
+    pub(super) fn run_scp(&mut self, data: &[u8]) -> Vec<u8> {
+        off_the_reactor(|| {
+            let (acks, files) = self.scp.as_mut().expect("scp active").feed(data);
+            for file in files {
+                self.store_upload(file);
+            }
+            acks
+        })
     }
 
     pub(super) async fn feed_terminal_byte(
