@@ -1530,16 +1530,74 @@ async fn scp_data_does_not_hold_up_other_tasks() {
         let other = tokio::spawn(async {});
         let started = Instant::now();
         while !other.is_finished() && started.elapsed() < Duration::from_secs(20) {
-            handler.run_scp(b"E\n");
+            handler.run_scp(b"E\n", started);
         }
         other.is_finished()
     });
     assert!(session.await.expect("session task"), "the worker was held");
 }
 
+#[tokio::test]
+async fn scp_files_past_the_packet_time_wait_but_a_slow_last_file_does_not_count() {
+    let dir = TestDir::new("scp-packet-time");
+    let mut handler = test_handler(dir.path().to_path_buf(), 1024);
+    let later = Instant::now() + Duration::from_secs(600);
+    let packet = b"C0644 1 a\n1\0C0644 1 b\n2\0C0644 1 c\n3\0";
+
+    assert_eq!(handler.run_scp(packet, later), (vec![0; 6], false));
+    assert_eq!(disk_usage(dir.path()), 3);
+
+    let overdue = Instant::now();
+    assert_eq!(handler.run_scp(packet, overdue), (vec![0; 2], true));
+    assert_eq!(handler.run_scp(&packet[..12], overdue), (vec![0; 2], false));
+}
+
+#[tokio::test]
+async fn scp_stops_at_the_session_deadline_and_keeps_the_unfinished_upload() {
+    let dir = TestDir::new("scp-expiry");
+    let mut handler = test_handler(dir.path().to_path_buf(), 1024);
+    let later = Instant::now() + Duration::from_secs(600);
+
+    handler.run_scp(b"C0644 100 a\npartial", later);
+    handler.session_deadline = Instant::now();
+    let (acks, data_left) = handler.run_scp(b" and late", later);
+    assert!(acks.is_empty() && data_left);
+    drop(handler);
+
+    let stored = std::fs::read(dir.path().join(sha256_hex(b"partial")));
+    assert_eq!(stored.expect("quarantined"), b"partial");
+    assert_eq!(disk_usage(dir.path()), 7);
+}
+
+#[tokio::test]
+async fn scp_files_past_the_packet_time_close_the_channel() {
+    let (_handle, mut channel, dir) =
+        channel_with_packet_time("scp-overdue", Duration::ZERO, AMPLE_WINDOW).await;
+    channel.exec(true, "scp -t /tmp").await.expect("exec");
+    read_bytes(&mut channel, 1).await;
+
+    let packet = b"C0644 1 a\n1\0C0644 1 b\n2\0";
+    channel.data(&packet[..]).await.expect("send files");
+    let (acks, status) = drain_until_closed(&mut channel).await;
+    assert_eq!(acks, [0, 0], "one file is acknowledged");
+    assert_eq!(status, Some(0));
+    assert_eq!(disk_usage(&dir.path().join("quarantine")), 1);
+}
+
 async fn sftp_session(
     tag: &str,
-    sftp_packet_time: Duration,
+    transfer_packet_time: Duration,
+    window_size: u32,
+) -> (ClientHandle, ClientChannel, TestDir) {
+    let (handle, channel, dir) =
+        channel_with_packet_time(tag, transfer_packet_time, window_size).await;
+    channel.request_subsystem(true, "sftp").await.expect("sftp");
+    (handle, channel, dir)
+}
+
+async fn channel_with_packet_time(
+    tag: &str,
+    transfer_packet_time: Duration,
     window_size: u32,
 ) -> (ClientHandle, ClientChannel, TestDir) {
     let dir = TestDir::new(tag);
@@ -1551,7 +1609,7 @@ async fn sftp_session(
     let server_config = Arc::new(server::server_config(&config, keys.expect("host keys")));
     let mut handler = handler_with(config, Arc::default());
     handler.scp = None;
-    handler.sftp_packet_time = sftp_packet_time;
+    handler.transfer_packet_time = transfer_packet_time;
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
     let port = listener.local_addr().expect("local addr").port();
@@ -1566,7 +1624,6 @@ async fn sftp_session(
     let login = handle.authenticate_password("root", "hunter2").await;
     assert!(login.expect("auth request").success());
     let channel = open_channel(&handle).await;
-    channel.request_subsystem(true, "sftp").await.expect("sftp");
     (handle, channel, dir)
 }
 

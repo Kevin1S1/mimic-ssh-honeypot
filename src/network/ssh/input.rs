@@ -92,7 +92,7 @@ impl MimicHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), russh::Error> {
-        let deadline = Instant::now() + self.sftp_packet_time;
+        let deadline = Instant::now() + self.transfer_packet_time;
         let mut unread = data;
         let mut replied = 0;
         while let Some((replies, requests_left)) = self.run_sftp_batch(unread, deadline) {
@@ -115,14 +115,22 @@ impl MimicHandler {
                 break;
             }
             if Instant::now() >= deadline {
-                tracing::debug!(
-                    event = "sftp_packet_time_exceeded",
-                    session_id = self.session_id,
-                );
-                return self.end_channel(channel, session, 0);
+                return self.end_overdue_transfer(channel, session);
             }
         }
         Ok(())
+    }
+
+    fn end_overdue_transfer(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), russh::Error> {
+        tracing::debug!(
+            event = "transfer_packet_time_exceeded",
+            session_id = self.session_id,
+        );
+        self.end_channel(channel, session, 0)
     }
 
     /// The replies and whether requests are left, or nothing once the session
@@ -155,17 +163,34 @@ impl MimicHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), russh::Error> {
-        let acks = self.run_scp(data);
-        self.send(channel, acks, session)
+        let deadline = Instant::now() + self.transfer_packet_time;
+        let (acks, data_left) = self.run_scp(data, deadline);
+        self.send(channel, acks, session)?;
+        if data_left && !self.session_expired() {
+            return self.end_overdue_transfer(channel, session);
+        }
+        Ok(())
     }
 
-    pub(super) fn run_scp(&mut self, data: &[u8]) -> Vec<u8> {
+    /// The acknowledgements and whether data is left because the packet's or
+    /// the session's time is up.
+    pub(super) fn run_scp(&mut self, data: &[u8], deadline: Instant) -> (Vec<u8>, bool) {
         off_the_reactor(|| {
-            let (acks, files) = self.scp.as_mut().expect("scp active").feed(data);
-            for file in files {
-                self.store_upload(file);
+            let mut acks = Vec::new();
+            let mut unread = data;
+            while !unread.is_empty() && !self.session_expired() {
+                let sink = self.scp.as_mut().expect("scp active");
+                let (more_acks, file, rest) = sink.feed_until_file(unread);
+                acks.extend(more_acks);
+                unread = rest;
+                if let Some(file) = file {
+                    self.store_upload(file);
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
             }
-            acks
+            (acks, !unread.is_empty())
         })
     }
 

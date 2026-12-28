@@ -64,8 +64,9 @@ const HISTORY_CAPACITY: usize = 1000;
 // multiply with their number.
 const MAX_EDITING_TIME: Duration = Duration::from_millis(500);
 
-// Shared by all SFTP requests in one packet, storing finished uploads included.
-const MAX_SFTP_PACKET_TIME: Duration = Duration::from_secs(2);
+// Shared by all SFTP requests or SCP files in one packet, storing finished
+// uploads included.
+const MAX_TRANSFER_PACKET_TIME: Duration = Duration::from_secs(2);
 
 const PTY_DEVICE: &str = "/dev/pts/0";
 
@@ -126,7 +127,7 @@ struct MimicHandler {
 
     sftp_backlog: OutputBacklog,
 
-    sftp_packet_time: Duration,
+    transfer_packet_time: Duration,
 
     output_meter: OutputMeter,
 
@@ -182,7 +183,7 @@ impl MimicHandler {
             scp: None,
             sftp: None,
             sftp_backlog: OutputBacklog::default(),
-            sftp_packet_time: MAX_SFTP_PACKET_TIME,
+            transfer_packet_time: MAX_TRANSFER_PACKET_TIME,
             output_meter: OutputMeter::default(),
             draining_channels: Vec::new(),
             quarantine_store: QuarantineStore::new(
@@ -609,8 +610,7 @@ impl MimicHandler {
 
 // Commands run synchronously and may take up to `Shell::MAX_LINE_TIME`, Tab
 // completions and history searches up to `MAX_EDITING_TIME`, the SFTP requests
-// of one packet up to `MAX_SFTP_PACKET_TIME`, and SCP uploads are hashed and
-// written to disk. With `cpus: 1.0`
+// or SCP files of one packet up to `MAX_TRANSFER_PACKET_TIME`. With `cpus: 1.0`
 // the runtime has a single worker, so running them on it would stop the accept
 // loop and every other session for that long.
 fn off_the_reactor<T>(work: impl FnOnce() -> T) -> T {

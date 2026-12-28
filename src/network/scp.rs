@@ -4,6 +4,10 @@ use sha2::{Digest, Sha256};
 const ACK: u8 = 0;
 const MAX_CONTROL_LINE: usize = 8192;
 const MAX_SCP_DEPTH: usize = 32;
+
+// NAME_MAX. Every file repeats the names of all directories above it, so long
+// ones would multiply. Longer names are cut, not refused, to keep the payload.
+const MAX_NAME_BYTES: usize = 255;
 const UNNAMED_FILE: &str = "unnamed";
 
 pub enum ScpMode {
@@ -171,16 +175,20 @@ impl ScpSink {
         self.recursive
     }
 
-    pub fn feed(&mut self, data: &[u8]) -> (Vec<u8>, Vec<CompletedFile>) {
+    /// Reads up to the end of the next file and returns it with the unread
+    /// rest, so that the caller stores one file before the next is parsed.
+    pub fn feed_until_file<'a>(
+        &mut self,
+        data: &'a [u8],
+    ) -> (Vec<u8>, Option<CompletedFile>, &'a [u8]) {
         let mut acks = Vec::new();
-        let mut done = Vec::new();
 
-        for &byte in data {
+        for (at, &byte) in data.iter().enumerate() {
             match self.file.as_mut() {
                 Some(file) if !file.body_complete() => file.accept_body_byte(byte, self.max_bytes),
                 Some(_) => {
-                    done.push(self.finish_file());
                     acks.push(ACK);
+                    return (acks, Some(self.finish_file()), &data[at + 1..]);
                 }
                 None => {
                     if self.accept_control_byte(byte) {
@@ -190,7 +198,7 @@ impl ScpSink {
             }
         }
 
-        (acks, done)
+        (acks, None, &[])
     }
 
     /// The file still being received when the transfer broke off. Its size and
@@ -274,20 +282,62 @@ fn parse_cd(line: &str) -> Option<ControlEntry> {
 
 fn sanitize_file_name(raw_name: &str) -> String {
     let without_controls: String = raw_name.chars().filter(|c| !c.is_control()).collect();
-    let name = without_controls
+    let mut name = without_controls
         .replace(['/', '\\'], "_")
         .replace("..", "_");
     if name.is_empty() {
-        UNNAMED_FILE.to_string()
-    } else {
-        name
+        return UNNAMED_FILE.to_string();
     }
+    name.truncate(crate::commands::floor_char_boundary(&name, MAX_NAME_BYTES));
+    name
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::network::digest::sha256_hex;
+
+    impl ScpSink {
+        pub(in crate::network) fn feed(
+            &mut self,
+            mut data: &[u8],
+        ) -> (Vec<u8>, Vec<CompletedFile>) {
+            let (mut acks, mut files) = (Vec::new(), Vec::new());
+            while !data.is_empty() {
+                let (more_acks, file, rest) = self.feed_until_file(data);
+                acks.extend(more_acks);
+                files.extend(file);
+                data = rest;
+            }
+            (acks, files)
+        }
+    }
+
+    #[test]
+    fn a_finished_file_is_handed_over_before_the_next_one_is_read() {
+        let mut sink = ScpSink::new("/tmp".into(), false, 1024);
+        let next = b"C0644 1 b\ny\0";
+        let packet = [&b"C0644 1 a\nx\0"[..], next].concat();
+
+        let (acks, file, rest) = sink.feed_until_file(&packet);
+        assert_eq!(acks, [ACK, ACK]);
+        assert_eq!(file.expect("first file").name, "a");
+        assert_eq!(rest, next);
+    }
+
+    #[test]
+    fn names_are_cut_at_the_length_a_real_filesystem_allows() {
+        let long = "\u{e4}".repeat(4000);
+        let mut sink = ScpSink::new("/tmp".into(), true, 1024);
+        for _ in 0..=MAX_SCP_DEPTH {
+            sink.feed(format!("D0755 0 {long}\n").as_bytes());
+        }
+        let (_, files) = sink.feed(format!("C0644 4 {long}\nbody\0").as_bytes());
+
+        assert_eq!(files[0].name, "\u{e4}".repeat(127));
+        assert!(files[0].rel_dir.len() <= MAX_SCP_DEPTH * (MAX_NAME_BYTES + 1));
+        assert_eq!(files[0].data, b"body");
+    }
 
     #[test]
     fn parses_sink_and_source() {
