@@ -39,11 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into shared helpers (#96, #105).
 
 ### Fixed
-- `ln -s` refuses a target longer than 4095 bytes, as on Linux (#ISSUE).
+- `ln -s` refuses a target longer than 4095 bytes, as on Linux (#145).
 - An unfinished upload is no longer lost when the client starts a second SFTP or
-  SCP transfer on the same channel (#ISSUE).
+  SCP transfer on the same channel (#145).
 - SFTP requests are all answered when the replies to one packet pass 1 MiB. The
-  rest used to wait until the client sent more (#ISSUE).
+  rest used to wait until the client sent more (#145).
 - `MIMIC_RESET_WINDOW=0` made the daily reset script crash. It now means no delay
   (#143).
 - `sh` and `bash` ran the random bytes of a file left by `wget` or `curl` as
@@ -121,7 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - Several ways for a logged-in client to fill memory or hold up other sessions
-  are closed (#ISSUE):
+  are closed (#145):
   - The SFTP requests or SCP files in one packet share a time limit of 2 s and
     run off the async worker. If more are left after that, or if the SFTP replies
     to one packet pass 8 MiB, the channel is closed.
