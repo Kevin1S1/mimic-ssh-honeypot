@@ -19,8 +19,8 @@ RUN cargo build --release --locked --bin mimic
 
 # ── Runtime stage ────────────────────────────────────────────────────
 # distroless/cc-debian12:nonroot — ~20 MB, no shell, no package manager.
-# The image ships with a nonroot user (uid 65534) so the binary never
-# runs as root inside the container.
+# The image ships with a nonroot user (uid 65532) so the binary never
+# runs as root inside the container; docker-compose.yml sets uid 65534.
 FROM gcr.io/distroless/cc-debian12:nonroot
 
 COPY --from=builder /build/target/release/mimic /usr/local/bin/mimic
