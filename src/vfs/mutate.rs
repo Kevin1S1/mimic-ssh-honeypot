@@ -1,4 +1,4 @@
-use super::{nodes, now_ts, NodeId, NodeKind, Vfs, MAX_COPY_DEPTH, MAX_VFS_DEPTH};
+use super::{nodes, now_ts, NodeId, NodeKind, Vfs, MAX_COPY_DEPTH, MAX_VFS_BYTES, MAX_VFS_DEPTH};
 
 impl Vfs {
     pub fn set_all_mtimes(&mut self, ts: i64) {
@@ -42,6 +42,17 @@ impl Vfs {
         true
     }
 
+    pub fn has_room_to_rename(&self, id: NodeId, new_name: &str) -> bool {
+        // `add_file` may end slightly past the cap; a name that does not grow
+        // must still be accepted then.
+        let after = self.content_bytes_after_rename(id, new_name);
+        after <= self.content_bytes.max(MAX_VFS_BYTES)
+    }
+
+    fn content_bytes_after_rename(&self, id: NodeId, new_name: &str) -> usize {
+        self.content_bytes - self.nodes[id].name.len() + new_name.len()
+    }
+
     pub fn rename(&mut self, id: NodeId, new_parent: NodeId, new_name: &str) -> bool {
         if !matches!(self.nodes[new_parent].kind, NodeKind::Directory { .. }) {
             return false;
@@ -54,6 +65,11 @@ impl Vfs {
         if self.depth_of(new_parent) + 1 + self.height_of(id) > MAX_VFS_DEPTH {
             return false;
         }
+
+        if !self.has_room_to_rename(id, new_name) {
+            return false;
+        }
+        self.content_bytes = self.content_bytes_after_rename(id, new_name);
 
         if let Some(old_parent) = self.nodes[id].parent {
             let old_name = self.nodes[id].name.clone();

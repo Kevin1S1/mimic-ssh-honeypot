@@ -1406,6 +1406,23 @@ fn the_ecdsa_host_key_is_served_but_does_not_move_the_persona() {
 }
 
 #[tokio::test]
+async fn a_client_variable_name_is_cut_like_its_value() {
+    let (handle, _dir) = honeypot("env-name").await;
+    let mut channel = open_channel(&handle).await;
+    let name = format!("LC_{}", "A".repeat(1000));
+    channel
+        .set_env(true, name.as_str(), "C")
+        .await
+        .expect("env");
+    channel.exec(true, "env").await.expect("exec");
+
+    let (seen, _) = drain_until_closed(&mut channel).await;
+    let cut = format!("{}=C", &name[..super::terminal::MAX_ENV_TEXT_LEN]);
+    let seen = String::from_utf8_lossy(&seen);
+    assert!(seen.lines().any(|line| line == cut), "{seen}");
+}
+
+#[tokio::test]
 async fn a_vi_command_line_stops_growing_at_the_input_limit() {
     let (_handle, mut channel, _dir) = shell_session("vi-colon-cap").await;
     channel.data(&b"vi f.txt\r"[..]).await.expect("send vi");

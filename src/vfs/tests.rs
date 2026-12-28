@@ -256,6 +256,46 @@ fn node_names_count_toward_the_byte_cap() {
 }
 
 #[test]
+fn a_rename_past_the_byte_cap_is_refused() {
+    let mut fs = Vfs::new();
+    let root = fs.root();
+    let stem = "n".repeat(MAX_VFS_BYTES / 4);
+    let ids: Vec<_> = (0..4)
+        .map(|i| fs.mkdir(root, &format!("d{i}"), 0o755, 0, 0))
+        .collect();
+
+    for (i, &id) in ids[..3].iter().enumerate() {
+        assert!(fs.rename(id, root, &format!("{stem}{i}")));
+    }
+    let fourth = format!("{stem}3");
+    assert!(!fs.rename(ids[3], root, &fourth));
+    assert_eq!(fs.child(root, "d3"), Some(ids[3]), "it keeps its old name");
+
+    assert!(fs.rename(ids[0], root, "short"));
+    assert!(fs.rename(ids[3], root, &fourth), "the old name is released");
+}
+
+#[test]
+fn renames_and_unlinks_keep_the_byte_count_exact() {
+    let mut fs = Vfs::new();
+    let root = fs.root();
+    let held = |fs: &Vfs| -> usize {
+        let bytes = |node: &Node| node.name.len() + node.file_bytes().map_or(0, |b| b.len());
+        fs.nodes.iter().map(bytes).sum()
+    };
+    let a = fs.add_file(root, "a", &b"data"[..], 0o644, 0, 0);
+    fs.add_file(root, "replaced", &b"old"[..], 0o644, 0, 0);
+
+    for name in ["longer-name", "b", "b", "replaced", "a"] {
+        assert!(fs.rename(a, root, name));
+        assert_eq!(fs.content_bytes, held(&fs), "renamed to {name}");
+    }
+    // An unlinked node stays in the arena, so its bytes stay counted.
+    fs.unlink(root, "a");
+    assert_eq!(fs.content_bytes, held(&fs));
+}
+
+#[test]
 fn unlink_detaches_child() {
     let mut fs = fixture();
     let tmp = fs.resolve(fs.root(), "/tmp").unwrap();

@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into shared helpers (#96, #105).
 
 ### Fixed
+- SFTP requests are all answered when the replies to one packet pass 1 MiB. The
+  rest used to wait until the client sent more (#ISSUE).
 - `sh` and `bash` ran the random bytes of a file left by `wget` or `curl` as
   command lines. They now refuse binary data as on Debian 12 (#137).
 - A malformed arithmetic expansion could end the session of the client that
@@ -113,20 +115,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now binds its writable `StateDirectory` onto `/data` (#106).
 
 ### Security
-- Limits for `vi` input, SFTP requests and SCP uploads, which a logged-in client
-  could use to fill memory or hold up other sessions (#ISSUE):
-  - The command line that `vi` opens with `:` is limited to 4096 bytes. It grew
-    without a limit.
+- Several ways for a logged-in client to fill memory or hold up other sessions
+  are closed (#ISSUE):
   - The SFTP requests or SCP files in one packet share a time limit of 2 s and
-    run off the async worker. If more are left after that, the channel is closed.
-  - Finished SFTP uploads are stored one at a time. One small packet could make
-    the sensor hold many uploads of up to `max_upload_bytes` in memory.
-  - SFTP requests are answered without waiting for more input when the replies
-    to one packet pass 1 MiB. Past 8 MiB the channel is closed.
-  - Open SFTP directory listings may hold 16 MiB per session. Every open handle
-    kept its own copy of all names, which was not counted anywhere.
-  - SCP files are stored one at a time, and their names are cut at 255 bytes. All
-    files in a packet were held in memory with a full copy of their path each.
+    run off the async worker. If more are left after that, or if the SFTP replies
+    to one packet pass 8 MiB, the channel is closed.
+  - SFTP and SCP uploads are stored one at a time. One small packet could make
+    the sensor hold many of them in memory.
+  - Open SFTP directory listings share 16 MiB per session. They were not limited.
+  - Names and paths have limits: 4095 bytes for an SFTP path, 255 bytes for an
+    SCP name, 256 characters for the name of a variable the client sends. A
+    renamed file counts its new name towards the 8 MiB of the virtual filesystem.
+  - The command line that `vi` opens with `:` is limited to 4096 bytes.
   - Data that arrives on a channel the sensor has already closed no longer runs
     as shell input.
 - Terminal input can no longer use CPU time without a limit (#141):

@@ -41,7 +41,7 @@ pub(super) fn terminal_dimension(requested: u32, fallback: u32) -> u32 {
 
 pub(super) const MAX_ACCEPTED_ENV: usize = 32;
 pub(super) const MAX_TERM_LEN: usize = 64;
-pub(super) const MAX_ENV_VALUE_LEN: usize = 256;
+pub(super) const MAX_ENV_TEXT_LEN: usize = 256;
 pub(super) const FALLBACK_TERM: &str = "xterm-256color";
 
 pub(super) fn is_locale_variable(name: &str) -> bool {
@@ -61,11 +61,10 @@ pub(super) fn sanitise_term(term: &str) -> String {
     }
 }
 
-pub(super) fn sanitise_env_value(value: &str) -> String {
-    value
-        .chars()
+pub(super) fn sanitise_env_text(text: &str) -> String {
+    text.chars()
         .filter(|c| !c.is_control())
-        .take(MAX_ENV_VALUE_LEN)
+        .take(MAX_ENV_TEXT_LEN)
         .collect()
 }
 

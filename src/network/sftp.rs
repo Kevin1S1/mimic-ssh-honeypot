@@ -46,6 +46,9 @@ const SSH_FXF_WRITE: u32 = 0x00000002;
 const MAX_SFTP_PACKET_LEN: usize = 256 * 1024;
 const MAX_SFTP_HANDLES: usize = 64;
 
+// PATH_MAX without its terminating NUL.
+const MAX_PATH_BYTES: usize = 4095;
+
 // Not part of the `max_upload_bytes` budget, which may be configured too small
 // for an ordinary listing.
 const MAX_OPEN_LISTING_BYTES: usize = 16 * 1024 * 1024;
@@ -308,8 +311,7 @@ impl SftpSession {
 
         match msg_type {
             SSH_FXP_REALPATH => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -317,8 +319,7 @@ impl SftpSession {
                 put_name_pkt(out, id, &[(&canonical, &canonical, None)]);
             }
             SSH_FXP_STAT => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -332,8 +333,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_LSTAT => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -358,8 +358,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_OPENDIR => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -450,8 +449,10 @@ impl SftpSession {
                 }
             }
             SSH_FXP_OPEN => {
-                let (Some(path), Some(pflags)) = (get_str(&mut cursor), get_u32(&mut cursor))
-                else {
+                let Some(path) = get_path(&mut cursor, out, id) else {
+                    return;
+                };
+                let Some(pflags) = get_u32(&mut cursor) else {
                     put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
                     return;
                 };
@@ -688,8 +689,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_SETSTAT => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let attrs = get_attrs(&mut cursor);
@@ -732,8 +732,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_REMOVE => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -754,8 +753,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_MKDIR => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let attrs = get_attrs(&mut cursor);
@@ -777,8 +775,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_RMDIR => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -808,9 +805,10 @@ impl SftpSession {
                 }
             }
             SSH_FXP_RENAME => {
-                let (Some(oldpath), Some(newpath)) = (get_str(&mut cursor), get_str(&mut cursor))
-                else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(oldpath) = get_path(&mut cursor, out, id) else {
+                    return;
+                };
+                let Some(newpath) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -834,8 +832,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_READLINK => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -861,10 +858,10 @@ impl SftpSession {
                 }
             }
             SSH_FXP_SYMLINK => {
-                let (Some(linkpath), Some(targetpath)) =
-                    (get_str(&mut cursor), get_str(&mut cursor))
-                else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(linkpath) = get_path(&mut cursor, out, id) else {
+                    return;
+                };
+                let Some(targetpath) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -1061,6 +1058,18 @@ fn get_bytes<'a>(cursor: &mut &'a [u8]) -> Option<&'a [u8]> {
 fn get_str<'a>(cursor: &mut &'a [u8]) -> Option<&'a str> {
     let bytes = get_bytes(cursor)?;
     std::str::from_utf8(bytes).ok()
+}
+
+fn get_path<'a>(cursor: &mut &'a [u8], out: &mut Vec<u8>, id: u32) -> Option<&'a str> {
+    let Some(path) = get_str(cursor) else {
+        put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+        return None;
+    };
+    if path.len() > MAX_PATH_BYTES {
+        put_status(out, id, SSH_FX_FAILURE, "Failure");
+        return None;
+    }
+    Some(path)
 }
 
 struct ParsedAttrs {
@@ -1739,6 +1748,53 @@ mod tests {
             for listing in 1..=listings {
                 assert!(open_dir(&mut session, &mut shell), "listing {listing}");
             }
+        }
+    }
+
+    #[test]
+    fn every_request_with_a_path_past_path_max_fails() {
+        let mut shell = test_shell();
+        let mut reply_to = |kind: u8, paths: &[&str]| {
+            let packet = make_pkt(kind, |p| {
+                put_u32(p, 1);
+                for path in paths {
+                    put_str(p, path);
+                }
+                put_u32(p, SSH_FXF_WRITE);
+                put_u32(p, 0);
+            });
+            SftpSession::new().feed(&packet, &mut shell, 1024).0
+        };
+        let refusal = |code: u32, text: &str| {
+            let mut out = Vec::new();
+            put_status(&mut out, 1, code, text);
+            out
+        };
+        let longest = format!("/{}", "n".repeat(MAX_PATH_BYTES - 1));
+        let too_long = format!("{longest}n");
+
+        for kind in [
+            SSH_FXP_OPEN,
+            SSH_FXP_LSTAT,
+            SSH_FXP_SETSTAT,
+            SSH_FXP_OPENDIR,
+            SSH_FXP_REMOVE,
+            SSH_FXP_MKDIR,
+            SSH_FXP_RMDIR,
+            SSH_FXP_REALPATH,
+            SSH_FXP_STAT,
+            SSH_FXP_READLINK,
+        ] {
+            let failure = refusal(SSH_FX_FAILURE, "Failure");
+            assert_eq!(reply_to(kind, &[&too_long]), failure, "request {kind}");
+            assert_ne!(reply_to(kind, &[&longest]), failure, "request {kind}");
+        }
+        for kind in [SSH_FXP_RENAME, SSH_FXP_SYMLINK] {
+            let failure = refusal(SSH_FX_FAILURE, "Failure");
+            for paths in [[&too_long, "/tmp/b"], ["/etc/hostname", &too_long]] {
+                assert_eq!(reply_to(kind, &paths), failure, "request {kind}");
+            }
+            assert_ne!(reply_to(kind, &["/tmp/a", &longest]), failure);
         }
     }
 }

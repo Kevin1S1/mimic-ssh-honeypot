@@ -15,7 +15,7 @@ use quarantine::QuarantineStore;
 use screen::ScreenHold;
 use server::{offered_methods, SharedState};
 use terminal::{
-    format_columns, is_locale_variable, sanitise_env_value, sanitise_term, terminal_dimension,
+    format_columns, is_locale_variable, sanitise_env_text, sanitise_term, terminal_dimension,
     PtyRequest, DEFAULT_COLS, DEFAULT_ROWS, MAX_ACCEPTED_ENV,
 };
 
@@ -742,8 +742,8 @@ impl Handler for MimicHandler {
 
         if self.accepted_env.len() < MAX_ACCEPTED_ENV {
             self.accepted_env.push((
-                variable_name.to_string(),
-                sanitise_env_value(variable_value),
+                sanitise_env_text(variable_name),
+                sanitise_env_text(variable_value),
             ));
         }
         session.channel_success(channel)?;

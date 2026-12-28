@@ -1,4 +1,4 @@
-﻿use super::{basename, resolve_parent, strip_trailing_slashes};
+use super::{basename, resolve_parent, strip_trailing_slashes};
 use crate::commands::CommandResult;
 use crate::shell::Shell;
 use crate::vfs::Vfs;
@@ -475,6 +475,10 @@ pub fn mv(shell: &mut Shell, args: &[String]) -> CommandResult {
                 out.push_str(&format!(
                     "mv: cannot move '{src}' to a subdirectory of itself, '{dest}/{name}'\n"
                 ));
+            } else if !shell.vfs.has_room_to_rename(src_id, &name) {
+                out.push_str(&format!(
+                    "mv: cannot move '{src}' to '{dest}': No space left on device\n"
+                ));
             } else {
                 out.push_str(&format!(
                     "mv: cannot move '{src}' to '{dest}': File name too long\n"
@@ -623,6 +627,26 @@ mod tests {
         assert!(run(&mut shell, "ls /tmp").contains('a'));
         run(&mut shell, "cd /tmp/a/b");
         assert_eq!(run(&mut shell, "pwd"), "/tmp/a/b\n");
+    }
+
+    #[test]
+    fn mv_to_a_longer_name_on_a_full_disk_says_so() {
+        let mut shell = Shell::new("root", "debian");
+        run(&mut shell, "touch /tmp/a");
+        let tmp = shell.vfs.resolve(shell.cwd, "/tmp").unwrap();
+        for size in (0..=23).rev().map(|power| 1 << power) {
+            let filler = vec![0; size];
+            shell
+                .vfs
+                .add_file(tmp, &format!("f{size}"), filler, 0o644, 0, 0);
+        }
+
+        let long = "b".repeat(100);
+        assert_eq!(
+            run(&mut shell, &format!("mv /tmp/a /tmp/{long}")),
+            format!("mv: cannot move '/tmp/a' to '/tmp/{long}': No space left on device\n")
+        );
+        assert_eq!(run(&mut shell, "mv /tmp/a /tmp/b; ls /tmp/b"), "/tmp/b\n");
     }
 
     #[test]
