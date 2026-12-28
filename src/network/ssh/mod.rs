@@ -64,6 +64,9 @@ const HISTORY_CAPACITY: usize = 1000;
 // multiply with their number.
 const MAX_EDITING_TIME: Duration = Duration::from_millis(500);
 
+// Shared by all SFTP requests in one packet, storing finished uploads included.
+const MAX_SFTP_PACKET_TIME: Duration = Duration::from_secs(2);
+
 const PTY_DEVICE: &str = "/dev/pts/0";
 
 const KERNEL_RELEASE: &str = "6.1.0-21-amd64";
@@ -123,6 +126,8 @@ struct MimicHandler {
 
     sftp_backlog: OutputBacklog,
 
+    sftp_packet_time: Duration,
+
     output_meter: OutputMeter,
 
     draining_channels: Vec<ChannelId>,
@@ -177,6 +182,7 @@ impl MimicHandler {
             scp: None,
             sftp: None,
             sftp_backlog: OutputBacklog::default(),
+            sftp_packet_time: MAX_SFTP_PACKET_TIME,
             output_meter: OutputMeter::default(),
             draining_channels: Vec::new(),
             quarantine_store: QuarantineStore::new(
@@ -265,7 +271,7 @@ impl MimicHandler {
         if session.has_pending_data(channel) {
             self.draining_channels.push(channel);
         }
-        self.close_channel(channel.number());
+        off_the_reactor(|| self.close_channel(channel.number()));
         Ok(())
     }
 
@@ -602,7 +608,8 @@ impl MimicHandler {
 }
 
 // Commands run synchronously and may take up to `Shell::MAX_LINE_TIME`, Tab
-// completions and history searches up to `MAX_EDITING_TIME`. With `cpus: 1.0`
+// completions and history searches up to `MAX_EDITING_TIME`, the SFTP requests
+// of one packet up to `MAX_SFTP_PACKET_TIME`. With `cpus: 1.0`
 // the runtime has a single worker, so running them on it would stop the accept
 // loop and every other session for that long.
 fn off_the_reactor<T>(work: impl FnOnce() -> T) -> T {
@@ -838,6 +845,11 @@ impl Handler for MimicHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // russh keeps delivering data for a channel closed on this side while
+        // output is queued on it. It must not reach the shell as typed lines.
+        if self.active_channel != Some(channel.number()) {
+            return Ok(());
+        }
         if self.sftp.is_some() {
             return self.feed_sftp(channel, data, session);
         }
@@ -892,7 +904,7 @@ impl Handler for MimicHandler {
             self.end_channel(channel, session, 0)?;
         } else if self.sftp.is_some() {
             let _ = self.shell();
-            self.drain_unfinished_uploads();
+            off_the_reactor(|| self.drain_unfinished_uploads());
             // The client is done sending; whatever replies are still held are
             // bounded by the backlog ceiling, so hand them over before closing.
             send_if_any(session, channel, self.sftp_backlog.release(true))?;
@@ -912,7 +924,7 @@ impl Handler for MimicHandler {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.close_channel(channel.number());
+        off_the_reactor(|| self.close_channel(channel.number()));
         Ok(())
     }
 }

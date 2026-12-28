@@ -3,6 +3,7 @@ use crate::shell::Shell;
 use crate::vfs::{Metadata, NodeKind, Vfs, DEFAULT_FILE_MODE, S_IFDIR, S_IFREG};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 const SSH_FXP_INIT: u8 = 1;
 const SSH_FXP_VERSION: u8 = 2;
@@ -47,7 +48,7 @@ const MAX_SFTP_HANDLES: usize = 64;
 
 const SFTP_SESSION_BUFFER_MULTIPLIER: u64 = 2;
 
-const MAX_SFTP_FEED_RESPONSE: usize = 1024 * 1024;
+const MAX_SFTP_BATCH_RESPONSE: usize = 1024 * 1024;
 const MAX_READ_CHUNK: usize = 32 * 1024;
 const MAX_DIR_ENTRIES_PER_READ: usize = 64;
 
@@ -70,6 +71,14 @@ pub struct SftpCompletedUpload {
     pub truncated: bool,
 
     pub interrupted: bool,
+}
+
+pub struct SftpBatch {
+    pub replies: Vec<u8>,
+
+    pub uploads: Vec<SftpCompletedUpload>,
+
+    pub requests_left: bool,
 }
 
 enum SftpHandle {
@@ -138,12 +147,17 @@ impl SftpSession {
         self.buffered_bytes.saturating_add(extra) <= Self::buffer_cap(max_upload_bytes)
     }
 
-    pub fn feed(
+    /// Runs at least one complete request, then stops at the deadline, at
+    /// `MAX_SFTP_BATCH_RESPONSE` or at a completed upload. An upload no longer
+    /// counts towards `buffered_bytes`, so the caller has to store it before
+    /// the next request runs.
+    pub fn run_requests(
         &mut self,
         data: &[u8],
         shell: &mut Shell,
         max_upload_bytes: u64,
-    ) -> (Vec<u8>, Vec<SftpCompletedUpload>) {
+        deadline: Instant,
+    ) -> SftpBatch {
         let mut out = Vec::new();
         let mut completed = Vec::new();
 
@@ -160,7 +174,8 @@ impl SftpSession {
 
             if pkt_len > MAX_SFTP_PACKET_LEN {
                 self.buf.clear();
-                return (out, completed);
+                read_pos = 0;
+                break;
             }
 
             if self.buf.len() - read_pos < 4 + pkt_len {
@@ -173,7 +188,10 @@ impl SftpSession {
             self.handle_packet(&pkt, shell, max_upload_bytes, &mut out, &mut completed);
             read_pos = pkt_end;
 
-            if out.len() >= MAX_SFTP_FEED_RESPONSE {
+            if out.len() >= MAX_SFTP_BATCH_RESPONSE
+                || !completed.is_empty()
+                || Instant::now() >= deadline
+            {
                 break;
             }
         }
@@ -182,7 +200,18 @@ impl SftpSession {
             self.buf.drain(0..read_pos);
         }
 
-        (out, completed)
+        SftpBatch {
+            replies: out,
+            uploads: completed,
+            requests_left: self.has_request_waiting(),
+        }
+    }
+
+    // An oversized packet counts as well: only `run_requests` discards it.
+    fn has_request_waiting(&self) -> bool {
+        let mut cursor = self.buf.as_slice();
+        get_u32(&mut cursor)
+            .is_some_and(|len| len as usize > MAX_SFTP_PACKET_LEN || cursor.len() >= len as usize)
     }
 
     pub fn into_pending_uploads(self, shell: &mut Shell) -> Vec<SftpCompletedUpload> {
@@ -1043,6 +1072,19 @@ mod tests {
         Shell::new("root", "debian")
     }
 
+    impl SftpSession {
+        fn feed(
+            &mut self,
+            data: &[u8],
+            shell: &mut Shell,
+            max_upload_bytes: u64,
+        ) -> (Vec<u8>, Vec<SftpCompletedUpload>) {
+            let deadline = Instant::now() + std::time::Duration::from_secs(600);
+            let batch = self.run_requests(data, shell, max_upload_bytes, deadline);
+            (batch.replies, batch.uploads)
+        }
+    }
+
     fn make_pkt(pkt_type: u8, payload_fn: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
         let mut out = Vec::new();
         send_packet(&mut out, pkt_type, payload_fn);
@@ -1496,5 +1538,91 @@ mod tests {
         assert_eq!(id, 42);
         let code = get_u32(&mut cur).unwrap();
         assert_eq!(code, SSH_FX_BAD_MESSAGE);
+    }
+
+    fn stat_pkt(id: u32, path: &str) -> Vec<u8> {
+        make_pkt(SSH_FXP_STAT, |p| {
+            put_u32(p, id);
+            put_str(p, path);
+        })
+    }
+
+    fn sparse_upload(handle: u32, max_upload_bytes: u64) -> Vec<u8> {
+        let handle = handle.to_be_bytes();
+        let mut packets = make_pkt(SSH_FXP_OPEN, |p| {
+            put_u32(p, 1);
+            put_str(p, "/tmp/sparse");
+            put_u32(p, SSH_FXF_WRITE);
+        });
+        packets.extend(make_pkt(SSH_FXP_WRITE, |p| {
+            put_u32(p, 2);
+            put_bytes(p, &handle);
+            put_u64(p, max_upload_bytes - 1);
+            put_bytes(p, b"x");
+        }));
+        packets.extend(make_pkt(SSH_FXP_CLOSE, |p| {
+            put_u32(p, 3);
+            put_bytes(p, &handle);
+        }));
+        packets
+    }
+
+    #[test]
+    fn a_finished_upload_is_handed_over_before_the_next_request_runs() {
+        const ROUNDS: u32 = 5;
+        let max_upload_bytes = 1024;
+        let later = Instant::now() + std::time::Duration::from_secs(600);
+        let mut session = SftpSession::new();
+        let mut shell = test_shell();
+        let packet: Vec<u8> = (1..=ROUNDS)
+            .flat_map(|handle| sparse_upload(handle, max_upload_bytes))
+            .collect();
+
+        let mut data = &packet[..];
+        for round in 1..=ROUNDS {
+            let batch = session.run_requests(data, &mut shell, max_upload_bytes, later);
+            data = &[];
+            assert_eq!(batch.uploads.len(), 1, "round {round}");
+            assert_eq!(batch.requests_left, round < ROUNDS, "round {round}");
+        }
+    }
+
+    #[test]
+    fn requests_past_the_deadline_wait_and_are_answered_with_the_same_bytes() {
+        let packet = [
+            stat_pkt(1, "/etc/hostname"),
+            stat_pkt(2, "/nonexistent"),
+            stat_pkt(3, "/etc"),
+        ]
+        .concat();
+        let mut shell = test_shell();
+        let (at_once, _) = SftpSession::new().feed(&packet, &mut shell, 1024);
+
+        let mut session = SftpSession::new();
+        let mut data = &packet[..];
+        let mut one_by_one = Vec::new();
+        for requests_left in [true, true, false] {
+            let batch = session.run_requests(data, &mut shell, 1024, Instant::now());
+            data = &[];
+            assert!(!batch.replies.is_empty(), "a batch runs one request");
+            assert_eq!(batch.requests_left, requests_left);
+            one_by_one.extend(batch.replies);
+        }
+        assert_eq!(one_by_one, at_once);
+    }
+
+    #[test]
+    fn an_oversized_packet_behind_a_stopped_batch_is_still_discarded() {
+        let mut packet = stat_pkt(1, "/etc");
+        put_u32(&mut packet, MAX_SFTP_PACKET_LEN as u32 + 1);
+        packet.extend([0; 100]);
+        let mut session = SftpSession::new();
+        let mut shell = test_shell();
+
+        let batch = session.run_requests(&packet, &mut shell, 1024, Instant::now());
+        assert!(batch.requests_left);
+        let batch = session.run_requests(&[], &mut shell, 1024, Instant::now());
+        assert!(!batch.requests_left);
+        assert!(session.buf.is_empty());
     }
 }

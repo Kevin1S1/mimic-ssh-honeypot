@@ -6,6 +6,7 @@ use super::{
 use crate::shell::line::{is_continuation, Reaction};
 use russh::server::Session;
 use russh::ChannelId;
+use tokio::time::Instant;
 
 /// SFTP replies generated but not yet handed to russh.
 ///
@@ -91,28 +92,61 @@ impl MimicHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), russh::Error> {
-        let _ = self.shell();
-        let (resp, uploads) = {
+        let deadline = Instant::now() + self.sftp_packet_time;
+        let mut unread = data;
+        let mut replied = 0;
+        while let Some((replies, requests_left)) = self.run_sftp_batch(unread, deadline) {
+            unread = &[];
+            replied += replies.len();
+            self.sftp_backlog.hold(replies);
+            self.pump_sftp_output(channel, session)?;
+            // Backpressure: a client that pipelines READs without reading the
+            // replies would otherwise grow the outbound queue without limit.
+            // What russh accepts for a large window stays in memory as well,
+            // until this callback returns.
+            if self.sftp_backlog.overflowed() || replied > MAX_PENDING_OUTPUT_BYTES {
+                tracing::debug!(
+                    event = "sftp_output_backlog_exceeded",
+                    session_id = self.session_id,
+                );
+                return self.end_channel(channel, session, 0);
+            }
+            if !requests_left {
+                break;
+            }
+            if Instant::now() >= deadline {
+                tracing::debug!(
+                    event = "sftp_packet_time_exceeded",
+                    session_id = self.session_id,
+                );
+                return self.end_channel(channel, session, 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// The replies and whether requests are left, or nothing once the session
+    /// time is up.
+    pub(super) fn run_sftp_batch(
+        &mut self,
+        data: &[u8],
+        deadline: Instant,
+    ) -> Option<(Vec<u8>, bool)> {
+        if self.session_expired() {
+            return None;
+        }
+        let deadline = deadline.min(self.session_deadline);
+        off_the_reactor(|| {
+            let _ = self.shell();
             let max_bytes = self.config.max_upload_bytes;
             let shell = self.shell.as_mut().expect("shell just initialised");
             let sftp = self.sftp.as_mut().expect("sftp active");
-            sftp.feed(data, shell, max_bytes)
-        };
-        for upload in uploads {
-            self.store_sftp_upload(upload);
-        }
-        self.sftp_backlog.hold(resp);
-        self.pump_sftp_output(channel, session)?;
-        // Backpressure: a client that pipelines READs without reading the
-        // replies would otherwise grow the outbound queue without limit.
-        if self.sftp_backlog.overflowed() {
-            tracing::debug!(
-                event = "sftp_output_backlog_exceeded",
-                session_id = self.session_id,
-            );
-            return self.end_channel(channel, session, 0);
-        }
-        Ok(())
+            let batch = sftp.run_requests(data, shell, max_bytes, deadline.into_std());
+            for upload in batch.uploads {
+                self.store_sftp_upload(upload);
+            }
+            Some((batch.replies, batch.requests_left))
+        })
     }
 
     pub(super) fn feed_scp(
