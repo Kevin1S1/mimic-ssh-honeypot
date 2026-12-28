@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SCP transfer on the same channel (#ISSUE).
 - SFTP requests are all answered when the replies to one packet pass 1 MiB. The
   rest used to wait until the client sent more (#ISSUE).
+- `MIMIC_RESET_WINDOW=0` made the daily reset script crash. It now means no delay
+  (#143).
 - `sh` and `bash` ran the random bytes of a file left by `wget` or `curl` as
   command lines. They now refuse binary data as on Debian 12 (#137).
 - A malformed arithmetic expansion could end the session of the client that
@@ -135,6 +137,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The command line that `vi` opens with `:` is limited to 4096 bytes.
   - Data that arrives on a channel the sensor has already closed no longer runs
     as shell input.
+- The daily reset failed for good once the quarantine held about 23,000 files, so
+  uploads were never wiped and the honeypot was never restarted (#143).
 - Terminal input can no longer use CPU time without a limit (#141):
   - History search (Ctrl-R) is much cheaper, shares the time limit of Tab
     completion and runs off the async worker.

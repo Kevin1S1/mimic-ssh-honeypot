@@ -10,6 +10,13 @@ docker compose up -d      # build and run the stack
 docker compose logs -f    # stream forensic logs
 ```
 
+To update, rebuild the image. Without `--build`, Compose keeps running the old one:
+
+```bash
+git pull
+docker compose up -d --build
+```
+
 Host port `22` is mapped to the container's `2222`. A named volume at `/data`
 persists host keys and the quarantine store across container restarts. The stack
 also includes the [daily reset](#daily-reset) sidecar.
@@ -17,6 +24,11 @@ also includes the [daily reset](#daily-reset) sidecar.
 > If a real SSH server already runs on port 22, move it to another port first (or
 > stop it with `sudo systemctl disable --now ssh` if you have console access).
 > Otherwise you lose remote access to the machine.
+
+> Run a real sensor on a Linux host. In a test with Docker Desktop on Windows,
+> `src_ip` was the address of the Docker network instead of the client's. Clients
+> that share an address also share the per-IP connection limit and the
+> `accept_after` count.
 
 ## Build from source
 
@@ -72,7 +84,7 @@ the previous one. Tune it with environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
-| `MIMIC_RESET_WINDOW` | `10800` | Max random delay in seconds (10800 = 3 h) |
+| `MIMIC_RESET_WINDOW` | `10800` | Max random delay in seconds (10800 = 3 h, 0 = no delay) |
 | `MIMIC_CONTAINER` | `mimic` | Name of the honeypot container to restart |
 | `MIMIC_DATA_DIR` | `/data` | Path to the data volume (quarantine is wiped under this) |
 

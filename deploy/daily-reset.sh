@@ -17,8 +17,8 @@
 #   MIMIC_CONTAINER     Container name for docker mode (default: mimic)
 #   MIMIC_SERVICE       Service name for systemd mode (default: mimic.service)
 #
-# In Docker, this script runs as a sidecar that loops forever; the compose
-# healthcheck keeps it visible.  Under systemd, a daily timer fires it once.
+# In Docker, this script runs as a sidecar that loops forever.
+# Under systemd, a daily timer fires it once.
 
 set -eu
 
@@ -31,6 +31,10 @@ SERVICE="${MIMIC_SERVICE:-mimic.service}"
 log() { printf '[mimic-reset] %s  %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
 
 random_delay() {
+    if [ "${WINDOW}" -eq 0 ]; then
+        echo 0
+        return
+    fi
     # POSIX-portable random: read 2 bytes from urandom, interpret as a number,
     # then mod by the window size.  Falls back to $RANDOM (bash/zsh/ash) if
     # /dev/urandom is unavailable.
@@ -50,7 +54,9 @@ wipe_ephemeral() {
     # directory itself and host_keys so the SSH fingerprint stays stable.
     if [ -d "${DATA_DIR}/quarantine" ]; then
         count=$(find "${DATA_DIR}/quarantine" -type f | wc -l)
-        rm -rf "${DATA_DIR}/quarantine"/*
+        # Not `rm quarantine/*`: enough small uploads make that argument list too
+        # long, and then neither the wipe nor the restart would ever happen.
+        find "${DATA_DIR}/quarantine" -mindepth 1 -delete
         log "wiped ${count} quarantine file(s)"
     fi
 }

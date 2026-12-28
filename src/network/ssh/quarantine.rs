@@ -266,9 +266,10 @@ fn stage_and_commit(
         Err(e) => return Err(e),
     };
     // No fsync: sync_all() holds up the session for the whole flush, and when a
-    // client disconnects the write runs on an async runtime worker. The atomic rename below still
-    // makes a fully written file appear at its final path; the only thing given
-    // up is durability across a host power loss, which a honeypot can tolerate.
+    // client disconnects the write runs on an async runtime worker. The atomic
+    // rename below still makes a fully written file appear at its final path; the
+    // only thing given up is durability across a host power loss, which a honeypot
+    // can tolerate.
     let written = file.write_all(data);
     drop(file);
     if let Err(e) = written.and_then(|()| std::fs::rename(&staging, path)) {
