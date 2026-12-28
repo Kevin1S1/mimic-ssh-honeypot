@@ -1406,6 +1406,59 @@ fn the_ecdsa_host_key_is_served_but_does_not_move_the_persona() {
 }
 
 #[tokio::test]
+async fn a_channel_with_tiny_packets_is_refused() {
+    let (port, _dir) = listening_honeypot("tiny-packets", 1800).await;
+    for (packet_size, window_size, accepted) in [
+        (1, 2_097_152, false),
+        (255, 2_097_152, false),
+        (256, 2_097_152, true),
+        (16_384, 1000, true),
+    ] {
+        let mut client_config = russh::client::Config::default();
+        client_config.maximum_packet_size = packet_size;
+        client_config.window_size = window_size;
+        let mut handle = connect(port, client_config).await;
+        let login = handle.authenticate_password("root", "hunter2").await;
+        assert!(login.expect("auth request").success());
+        let opened = handle.channel_open_session().await;
+        assert_eq!(opened.is_ok(), accepted, "{packet_size} {window_size}");
+    }
+}
+
+#[tokio::test]
+async fn a_second_transfer_on_a_channel_keeps_the_unfinished_upload() {
+    let (_handle, mut channel, dir) =
+        channel_with_packet_time("second-transfer", AMPLE_TIME, AMPLE_WINDOW).await;
+    let stored = |data: &[u8]| {
+        let path = dir.path().join("quarantine").join(sha256_hex(data));
+        std::fs::read(path).ok()
+    };
+
+    channel.request_subsystem(true, "sftp").await.expect("sftp");
+    let upload = [
+        sftp_open("/tmp/a", SFTP_FOR_WRITING),
+        sftp_write(1, b"over sftp"),
+    ]
+    .concat();
+    channel.data(&upload[..]).await.expect("send upload");
+    read_bytes(&mut channel, SFTP_HANDLE_LEN + SFTP_STATUS_LEN).await;
+    channel.request_subsystem(true, "sftp").await.expect("sftp");
+    let request = sftp_path_request(SFTP_MKDIR, "/tmp/x");
+    channel.data(&request[..]).await.expect("send request");
+    read_bytes(&mut channel, SFTP_STATUS_LEN).await;
+    assert_eq!(stored(b"over sftp").as_deref(), Some(&b"over sftp"[..]));
+
+    channel.exec(true, "scp -t /tmp").await.expect("exec");
+    read_bytes(&mut channel, 1).await;
+    let upload = b"C0644 100 b\nover scp";
+    channel.data(&upload[..]).await.expect("send upload");
+    read_bytes(&mut channel, 1).await;
+    channel.exec(true, "scp -t /tmp").await.expect("exec");
+    read_bytes(&mut channel, 1).await;
+    assert_eq!(stored(b"over scp").as_deref(), Some(&b"over scp"[..]));
+}
+
+#[tokio::test]
 async fn a_client_variable_name_is_cut_like_its_value() {
     let (handle, _dir) = honeypot("env-name").await;
     let mut channel = open_channel(&handle).await;

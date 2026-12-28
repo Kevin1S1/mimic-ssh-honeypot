@@ -54,6 +54,12 @@ const MAX_PENDING_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 // would otherwise be charged far less than the memory it holds.
 const QUEUED_WRITE_OVERHEAD_BYTES: usize = 64;
 
+// The client chooses how large the packets sent to it may be, and each one costs
+// about 40 bytes on top. At a size of 1, 8 MiB of output would take over 300 MB.
+// russh only tells the smaller of this size and the initial window, so the limit
+// stays far below the window of any known client.
+const MIN_CLIENT_PACKET_SIZE: usize = 256;
+
 const LOGOUT: &str = "logout\n";
 
 const SSH_EXTENDED_DATA_STDERR: u32 = 1;
@@ -696,7 +702,10 @@ impl Handler for MimicHandler {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.earlier_output_drained(session) && self.try_open_channel(channel.id().number()) {
+        if channel.writable_packet_size().await >= MIN_CLIENT_PACKET_SIZE
+            && self.earlier_output_drained(session)
+            && self.try_open_channel(channel.id().number())
+        {
             reply.accept().await;
         } else {
             reply
@@ -778,6 +787,8 @@ impl Handler for MimicHandler {
     ) -> Result<(), Self::Error> {
         if name == "sftp" {
             event::subsystem_request(self.session_id, self.peer, "sftp", true);
+            // A second request on the same channel replaces the first.
+            off_the_reactor(|| self.drain_unfinished_uploads());
             self.sftp = Some(SftpSession::new());
             session.channel_success(channel)?;
             Ok(())

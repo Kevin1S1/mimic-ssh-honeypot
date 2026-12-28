@@ -1,7 +1,7 @@
 use super::{basename, resolve_parent, strip_trailing_slashes};
 use crate::commands::CommandResult;
 use crate::shell::Shell;
-use crate::vfs::Vfs;
+use crate::vfs::{Vfs, MAX_SYMLINK_TARGET_BYTES};
 
 pub fn touch(shell: &mut Shell, args: &[String]) -> CommandResult {
     let mut no_create = false;
@@ -541,6 +541,15 @@ pub fn ln(shell: &mut Shell, args: &[String]) -> CommandResult {
         },
     };
 
+    if target.len() > MAX_SYMLINK_TARGET_BYTES {
+        return CommandResult::err(
+            format!(
+                "ln: failed to create symbolic link '{name}' -> '{target}': File name too long\n"
+            ),
+            1,
+        );
+    }
+
     if shell.vfs.child(parent, &name).is_some() {
         if !force {
             return CommandResult::err(
@@ -647,6 +656,19 @@ mod tests {
             format!("mv: cannot move '/tmp/a' to '/tmp/{long}': No space left on device\n")
         );
         assert_eq!(run(&mut shell, "mv /tmp/a /tmp/b; ls /tmp/b"), "/tmp/b\n");
+    }
+
+    #[test]
+    fn ln_refuses_a_target_past_path_max_and_keeps_the_old_link() {
+        let mut shell = Shell::new("root", "debian");
+        run(&mut shell, "ln -s /etc/hostname /tmp/x");
+        let long = "t".repeat(4096);
+        let args = ["-sf", long.as_str(), "/tmp/x"].map(String::from);
+        assert_eq!(
+            super::ln(&mut shell, &args).stderr,
+            format!("ln: failed to create symbolic link 'x' -> '{long}': File name too long\n")
+        );
+        assert_eq!(run(&mut shell, "cat /tmp/x"), "debian\n");
     }
 
     #[test]

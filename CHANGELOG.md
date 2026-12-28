@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into shared helpers (#96, #105).
 
 ### Fixed
+- `ln -s` refuses a target longer than 4095 bytes, as on Linux (#ISSUE).
+- An unfinished upload is no longer lost when the client starts a second SFTP or
+  SCP transfer on the same channel (#ISSUE).
 - SFTP requests are all answered when the replies to one packet pass 1 MiB. The
   rest used to wait until the client sent more (#ISSUE).
 - `sh` and `bash` ran the random bytes of a file left by `wget` or `curl` as
@@ -125,7 +128,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Open SFTP directory listings share 16 MiB per session. They were not limited.
   - Names and paths have limits: 4095 bytes for an SFTP path, 255 bytes for an
     SCP name, 256 characters for the name of a variable the client sends. A
-    renamed file counts its new name towards the 8 MiB of the virtual filesystem.
+    renamed file counts its new name towards the 8 MiB of the virtual filesystem,
+    and a copied symlink its target.
+  - A client that asks for packets or a window smaller than 256 bytes gets no
+    channel. Output sent in tiny packets took many times its size in memory.
   - The command line that `vi` opens with `:` is limited to 4096 bytes.
   - Data that arrives on a channel the sensor has already closed no longer runs
     as shell input.

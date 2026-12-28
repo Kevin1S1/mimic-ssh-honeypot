@@ -1065,8 +1065,9 @@ fn get_path<'a>(cursor: &mut &'a [u8], out: &mut Vec<u8>, id: u32) -> Option<&'a
         put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
         return None;
     };
+    // What sftp-server makes of ENAMETOOLONG.
     if path.len() > MAX_PATH_BYTES {
-        put_status(out, id, SSH_FX_FAILURE, "Failure");
+        put_status(out, id, SSH_FX_BAD_MESSAGE, "Bad message");
         return None;
     }
     Some(path)
@@ -1785,12 +1786,12 @@ mod tests {
             SSH_FXP_STAT,
             SSH_FXP_READLINK,
         ] {
-            let failure = refusal(SSH_FX_FAILURE, "Failure");
+            let failure = refusal(SSH_FX_BAD_MESSAGE, "Bad message");
             assert_eq!(reply_to(kind, &[&too_long]), failure, "request {kind}");
             assert_ne!(reply_to(kind, &[&longest]), failure, "request {kind}");
         }
         for kind in [SSH_FXP_RENAME, SSH_FXP_SYMLINK] {
-            let failure = refusal(SSH_FX_FAILURE, "Failure");
+            let failure = refusal(SSH_FX_BAD_MESSAGE, "Bad message");
             for paths in [[&too_long, "/tmp/b"], ["/etc/hostname", &too_long]] {
                 assert_eq!(reply_to(kind, &paths), failure, "request {kind}");
             }

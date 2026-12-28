@@ -265,8 +265,8 @@ fn stage_and_commit(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(0),
         Err(e) => return Err(e),
     };
-    // No fsync: quarantine writes run inline on an async runtime worker, and
-    // sync_all() blocks it for the whole flush. The atomic rename below still
+    // No fsync: sync_all() holds up the session for the whole flush, and when a
+    // client disconnects the write runs on an async runtime worker. The atomic rename below still
     // makes a fully written file appear at its final path; the only thing given
     // up is durability across a host power loss, which a honeypot can tolerate.
     let written = file.write_all(data);

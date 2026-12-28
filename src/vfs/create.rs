@@ -1,6 +1,6 @@
 use super::{
-    now_ts, Metadata, Node, NodeId, NodeKind, Vfs, DEFAULT_FILE_MODE, MAX_VFS_BYTES, S_IFDIR,
-    S_IFLNK, S_IFREG,
+    now_ts, Metadata, Node, NodeId, NodeKind, Vfs, DEFAULT_FILE_MODE, MAX_SYMLINK_TARGET_BYTES,
+    MAX_VFS_BYTES, S_IFDIR, S_IFLNK, S_IFREG,
 };
 use std::collections::BTreeMap;
 
@@ -133,18 +133,27 @@ impl Vfs {
         if let Some(existing) = self.child(parent, name) {
             return existing;
         }
-        // The link target is unbounded attacker input (an SFTP SYMLINK packet
-        // carries up to a 256 KiB target); count it toward the byte ceiling so
-        // repeated links can't grow memory past the 8 MiB cap.
-        if self.content_bytes + target.len() > MAX_VFS_BYTES {
+        let meta = Metadata::new(S_IFLNK, 0o777, 0, 0);
+        self.insert_symlink(parent, name, target.to_string(), meta)
+    }
+
+    // The target is attacker input. It counts toward the byte ceiling so that
+    // many links can't grow memory past the 8 MiB cap.
+    pub(super) fn insert_symlink(
+        &mut self,
+        parent: NodeId,
+        name: &str,
+        target: String,
+        meta: Metadata,
+    ) -> NodeId {
+        let target_len = target.len();
+        if target_len > MAX_SYMLINK_TARGET_BYTES || self.content_bytes + target_len > MAX_VFS_BYTES
+        {
             return parent;
         }
-        let kind = NodeKind::Symlink {
-            target: target.to_string(),
-        };
-        let id = self.insert(parent, name, kind, Metadata::new(S_IFLNK, 0o777, 0, 0));
+        let id = self.insert(parent, name, NodeKind::Symlink { target }, meta);
         if id != parent {
-            self.content_bytes += target.len();
+            self.content_bytes += target_len;
         }
         id
     }

@@ -125,7 +125,7 @@ impl Vfs {
             ),
             NodeKind::Symlink { target } => {
                 self.unlink(dst_parent, dst_name);
-                self.insert(dst_parent, dst_name, NodeKind::Symlink { target }, meta)
+                self.insert_symlink(dst_parent, dst_name, target, meta)
             }
             NodeKind::Directory { .. } => {
                 let new_dir =
