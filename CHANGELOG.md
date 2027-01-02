@@ -39,6 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into shared helpers (#96, #105).
 
 ### Fixed
+- `ln -s` refuses a target longer than 4095 bytes, as on Linux (#145).
+- An unfinished upload is no longer lost when the client starts a second SFTP or
+  SCP transfer on the same channel (#145).
+- SFTP requests are all answered when the replies to one packet pass 1 MiB. The
+  rest used to wait until the client sent more (#145).
 - `MIMIC_RESET_WINDOW=0` made the daily reset script crash. It now means no delay
   (#143).
 - `sh` and `bash` ran the random bytes of a file left by `wget` or `curl` as
@@ -115,6 +120,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now binds its writable `StateDirectory` onto `/data` (#106).
 
 ### Security
+- Several ways for a logged-in client to fill memory or hold up other sessions
+  are closed (#145):
+  - The SFTP requests or SCP files in one packet share a time limit of 2 s, and
+    expensive ones run off the async worker. If more are left after that, or if
+    the SFTP replies to one packet pass 8 MiB, the channel is closed.
+  - SFTP and SCP uploads are stored one at a time. One small packet could make
+    the sensor hold many of them in memory.
+  - Open SFTP directory listings share 16 MiB per session. They were not limited.
+  - Names and paths have limits: 4095 bytes for an SFTP path, 255 bytes for an
+    SCP name, 256 characters for the name of a variable the client sends. A
+    renamed file counts its new name towards the 8 MiB of the virtual filesystem,
+    and a copied symlink its target.
+  - A client that asks for packets or a window smaller than 256 bytes gets no
+    channel. Output sent in tiny packets took many times its size in memory.
+  - The command line that `vi` opens with `:` is limited to 4096 bytes.
+  - Data that arrives on a channel the sensor has already closed no longer runs
+    as shell input.
 - The daily reset failed for good once the quarantine held about 23,000 files, so
   uploads were never wiped and the honeypot was never restarted (#143).
 - Terminal input can no longer use CPU time without a limit (#141):

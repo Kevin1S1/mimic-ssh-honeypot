@@ -838,7 +838,11 @@ fn the_recon_commands_agree_on_one_timeline() {
     assert!(run(&mut shell, "top -b").contains(&banner));
 
     let last = run(&mut shell, "last");
-    assert!(last.contains(&year), "last should be in {year}: {last}");
+    let boot_year = clock::format(clock::boot_time(), "%Y");
+    assert!(
+        last.contains(&boot_year),
+        "last should be in {boot_year}: {last}"
+    );
     assert!(last.contains("still logged in"));
     assert!(last.contains("wtmp begins"));
 

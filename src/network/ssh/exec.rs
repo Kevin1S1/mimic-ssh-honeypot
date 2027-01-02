@@ -22,6 +22,8 @@ impl MimicHandler {
                     CommandSource::Transfer,
                     None,
                 );
+                // A second request on the same channel replaces the first.
+                off_the_reactor(|| self.drain_unfinished_uploads());
                 self.scp = Some(ScpSink::new(
                     target,
                     recursive,

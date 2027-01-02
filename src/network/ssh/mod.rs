@@ -15,7 +15,7 @@ use quarantine::QuarantineStore;
 use screen::ScreenHold;
 use server::{offered_methods, SharedState};
 use terminal::{
-    format_columns, is_locale_variable, sanitise_env_value, sanitise_term, terminal_dimension,
+    format_columns, is_locale_variable, sanitise_env_text, sanitise_term, terminal_dimension,
     PtyRequest, DEFAULT_COLS, DEFAULT_ROWS, MAX_ACCEPTED_ENV,
 };
 
@@ -54,6 +54,12 @@ const MAX_PENDING_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 // would otherwise be charged far less than the memory it holds.
 const QUEUED_WRITE_OVERHEAD_BYTES: usize = 64;
 
+// The client chooses how large the packets sent to it may be, and each one costs
+// about 40 bytes on top. At a size of 1, 8 MiB of output would take over 300 MB.
+// russh only tells the smaller of this size and the initial window, so the limit
+// stays far below the window of any known client.
+const MIN_CLIENT_PACKET_SIZE: usize = 256;
+
 const LOGOUT: &str = "logout\n";
 
 const SSH_EXTENDED_DATA_STDERR: u32 = 1;
@@ -63,6 +69,10 @@ const HISTORY_CAPACITY: usize = 1000;
 // Shared by all Tabs and history searches in one packet. A limit per key would
 // multiply with their number.
 const MAX_EDITING_TIME: Duration = Duration::from_millis(500);
+
+// Shared by all SFTP requests or SCP files in one packet, storing finished
+// uploads included.
+const MAX_TRANSFER_PACKET_TIME: Duration = Duration::from_secs(2);
 
 const PTY_DEVICE: &str = "/dev/pts/0";
 
@@ -123,6 +133,8 @@ struct MimicHandler {
 
     sftp_backlog: OutputBacklog,
 
+    transfer_packet_time: Duration,
+
     output_meter: OutputMeter,
 
     draining_channels: Vec<ChannelId>,
@@ -177,6 +189,7 @@ impl MimicHandler {
             scp: None,
             sftp: None,
             sftp_backlog: OutputBacklog::default(),
+            transfer_packet_time: MAX_TRANSFER_PACKET_TIME,
             output_meter: OutputMeter::default(),
             draining_channels: Vec::new(),
             quarantine_store: QuarantineStore::new(
@@ -265,7 +278,7 @@ impl MimicHandler {
         if session.has_pending_data(channel) {
             self.draining_channels.push(channel);
         }
-        self.close_channel(channel.number());
+        off_the_reactor(|| self.close_channel(channel.number()));
         Ok(())
     }
 
@@ -602,14 +615,28 @@ impl MimicHandler {
 }
 
 // Commands run synchronously and may take up to `Shell::MAX_LINE_TIME`, Tab
-// completions and history searches up to `MAX_EDITING_TIME`. With `cpus: 1.0`
+// completions and history searches up to `MAX_EDITING_TIME`, the SFTP requests
+// or SCP files of one packet up to `MAX_TRANSFER_PACKET_TIME`. With `cpus: 1.0`
 // the runtime has a single worker, so running them on it would stop the accept
 // loop and every other session for that long.
 fn off_the_reactor<T>(work: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
+    #[cfg(test)]
+    tests::LEFT_THE_REACTOR.with(|count| count.set(count.get() + 1));
     match Handle::current().runtime_flavor() {
         RuntimeFlavor::MultiThread => tokio::task::block_in_place(work),
         _ => work(),
+    }
+}
+
+// Leaving the reactor hands the worker to another thread. Doing that for every
+// packet of a transfer starts so many threads that their allocator arenas can
+// use up the memory of the container.
+fn off_the_reactor_unless<T>(light: bool, work: impl FnOnce() -> T) -> T {
+    if light {
+        work()
+    } else {
+        off_the_reactor(work)
     }
 }
 
@@ -688,7 +715,10 @@ impl Handler for MimicHandler {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.earlier_output_drained(session) && self.try_open_channel(channel.id().number()) {
+        if channel.writable_packet_size().await >= MIN_CLIENT_PACKET_SIZE
+            && self.earlier_output_drained(session)
+            && self.try_open_channel(channel.id().number())
+        {
             reply.accept().await;
         } else {
             reply
@@ -734,8 +764,8 @@ impl Handler for MimicHandler {
 
         if self.accepted_env.len() < MAX_ACCEPTED_ENV {
             self.accepted_env.push((
-                variable_name.to_string(),
-                sanitise_env_value(variable_value),
+                sanitise_env_text(variable_name),
+                sanitise_env_text(variable_value),
             ));
         }
         session.channel_success(channel)?;
@@ -770,6 +800,8 @@ impl Handler for MimicHandler {
     ) -> Result<(), Self::Error> {
         if name == "sftp" {
             event::subsystem_request(self.session_id, self.peer, "sftp", true);
+            // A second request on the same channel replaces the first.
+            off_the_reactor(|| self.drain_unfinished_uploads());
             self.sftp = Some(SftpSession::new());
             session.channel_success(channel)?;
             Ok(())
@@ -838,6 +870,11 @@ impl Handler for MimicHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // russh keeps delivering data for a channel closed on this side while
+        // output is queued on it. It must not reach the shell as typed lines.
+        if self.active_channel != Some(channel.number()) {
+            return Ok(());
+        }
         if self.sftp.is_some() {
             return self.feed_sftp(channel, data, session);
         }
@@ -892,7 +929,7 @@ impl Handler for MimicHandler {
             self.end_channel(channel, session, 0)?;
         } else if self.sftp.is_some() {
             let _ = self.shell();
-            self.drain_unfinished_uploads();
+            off_the_reactor(|| self.drain_unfinished_uploads());
             // The client is done sending; whatever replies are still held are
             // bounded by the backlog ceiling, so hand them over before closing.
             send_if_any(session, channel, self.sftp_backlog.release(true))?;
@@ -912,7 +949,7 @@ impl Handler for MimicHandler {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.close_channel(channel.number());
+        off_the_reactor(|| self.close_channel(channel.number()));
         Ok(())
     }
 }

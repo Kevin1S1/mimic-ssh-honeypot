@@ -15,6 +15,10 @@ use tokio::time::Instant;
 type ClientHandle = russh::client::Handle<TestClient>;
 type ClientChannel = russh::Channel<russh::client::Msg>;
 
+thread_local! {
+    pub(super) static LEFT_THE_REACTOR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct TestDir(PathBuf);
 
 impl TestDir {
@@ -1403,4 +1407,535 @@ fn the_ecdsa_host_key_is_served_but_does_not_move_the_persona() {
         server::persona_seed(&before_ecdsa, "sensor"),
         "adding the ECDSA key must not change an existing sensor's persona"
     );
+}
+
+#[tokio::test]
+async fn a_channel_with_tiny_packets_is_refused() {
+    let (port, _dir) = listening_honeypot("tiny-packets", 1800).await;
+    for (packet_size, window_size, accepted) in [
+        (1, 2_097_152, false),
+        (255, 2_097_152, false),
+        (256, 2_097_152, true),
+        (16_384, 1000, true),
+    ] {
+        let mut client_config = russh::client::Config::default();
+        client_config.maximum_packet_size = packet_size;
+        client_config.window_size = window_size;
+        let mut handle = connect(port, client_config).await;
+        let login = handle.authenticate_password("root", "hunter2").await;
+        assert!(login.expect("auth request").success());
+        let opened = handle.channel_open_session().await;
+        assert_eq!(opened.is_ok(), accepted, "{packet_size} {window_size}");
+    }
+}
+
+#[tokio::test]
+async fn a_second_transfer_on_a_channel_keeps_the_unfinished_upload() {
+    let (_handle, mut channel, dir) =
+        channel_with_packet_time("second-transfer", AMPLE_TIME, AMPLE_WINDOW).await;
+    let stored = |data: &[u8]| {
+        let path = dir.path().join("quarantine").join(sha256_hex(data));
+        std::fs::read(path).ok()
+    };
+
+    channel.request_subsystem(true, "sftp").await.expect("sftp");
+    let upload = [
+        sftp_open("/tmp/a", SFTP_FOR_WRITING),
+        sftp_write(1, b"over sftp"),
+    ]
+    .concat();
+    channel.data(&upload[..]).await.expect("send upload");
+    read_bytes(&mut channel, SFTP_HANDLE_LEN + SFTP_STATUS_LEN).await;
+    channel.request_subsystem(true, "sftp").await.expect("sftp");
+    let request = sftp_path_request(SFTP_MKDIR, "/tmp/x");
+    channel.data(&request[..]).await.expect("send request");
+    read_bytes(&mut channel, SFTP_STATUS_LEN).await;
+    assert_eq!(stored(b"over sftp").as_deref(), Some(&b"over sftp"[..]));
+
+    channel.exec(true, "scp -t /tmp").await.expect("exec");
+    read_bytes(&mut channel, 1).await;
+    let upload = b"C0644 100 b\nover scp";
+    channel.data(&upload[..]).await.expect("send upload");
+    read_bytes(&mut channel, 1).await;
+    channel.exec(true, "scp -t /tmp").await.expect("exec");
+    read_bytes(&mut channel, 1).await;
+    assert_eq!(stored(b"over scp").as_deref(), Some(&b"over scp"[..]));
+}
+
+#[tokio::test]
+async fn a_client_variable_name_is_cut_like_its_value() {
+    let (handle, _dir) = honeypot("env-name").await;
+    let mut channel = open_channel(&handle).await;
+    let name = format!("LC_{}", "A".repeat(1000));
+    channel
+        .set_env(true, name.as_str(), "C")
+        .await
+        .expect("env");
+    channel.exec(true, "env").await.expect("exec");
+
+    let (seen, _) = drain_until_closed(&mut channel).await;
+    let cut = format!("{}=C", &name[..super::terminal::MAX_ENV_TEXT_LEN]);
+    let seen = String::from_utf8_lossy(&seen);
+    assert!(seen.lines().any(|line| line == cut), "{seen}");
+}
+
+#[tokio::test]
+async fn a_vi_command_line_stops_growing_at_the_input_limit() {
+    let (_handle, mut channel, _dir) = shell_session("vi-colon-cap").await;
+    channel.data(&b"vi f.txt\r"[..]).await.expect("send vi");
+    read_for(&mut channel, Duration::from_millis(500)).await;
+
+    let mut typed = b":".to_vec();
+    typed.extend([b'a'; MAX_COMMAND_LEN + 100]);
+    typed.extend([DELETE; MAX_COMMAND_LEN]);
+    typed.extend(b"q\r");
+    channel.data(&typed[..]).await.expect("send command line");
+    let after = read_text(&mut channel, Duration::from_millis(500)).await;
+    assert!(after.contains("root@debian"), "vi did not quit: {after:?}");
+}
+
+const SFTP_OPEN: u8 = 3;
+const SFTP_CLOSE: u8 = 4;
+const SFTP_READ: u8 = 5;
+const SFTP_WRITE: u8 = 6;
+const SFTP_MKDIR: u8 = 14;
+const SFTP_STAT: u8 = 17;
+const SFTP_FOR_READING: u32 = 1;
+const SFTP_FOR_WRITING: u32 = 2;
+const SFTP_READ_LEN: usize = 32 * 1024;
+const SFTP_STATUS_LEN: usize = 23;
+const SFTP_HANDLE_LEN: usize = 17;
+const SFTP_DATA_LEN: usize = SFTP_READ_LEN + 13;
+
+fn sftp_string(bytes: &[u8]) -> Vec<u8> {
+    [&(bytes.len() as u32).to_be_bytes()[..], bytes].concat()
+}
+
+fn sftp_request(kind: u8, fields: &[&[u8]]) -> Vec<u8> {
+    let body = [&[kind, 0, 0, 0, 1][..], &fields.concat()].concat();
+    sftp_string(&body)
+}
+
+fn sftp_open(path: &str, flags: u32) -> Vec<u8> {
+    let path = sftp_string(path.as_bytes());
+    sftp_request(SFTP_OPEN, &[&path, &flags.to_be_bytes(), &[0; 4]])
+}
+
+fn sftp_write(handle: u32, data: &[u8]) -> Vec<u8> {
+    sftp_write_at(handle, 0, data)
+}
+
+fn sftp_write_at(handle: u32, offset: usize, data: &[u8]) -> Vec<u8> {
+    let handle = sftp_string(&handle.to_be_bytes());
+    let offset = (offset as u64).to_be_bytes();
+    sftp_request(SFTP_WRITE, &[&handle, &offset, &sftp_string(data)])
+}
+
+fn sftp_close(handle: u32) -> Vec<u8> {
+    sftp_request(SFTP_CLOSE, &[&sftp_string(&handle.to_be_bytes())])
+}
+
+fn sftp_read(handle: u32) -> Vec<u8> {
+    let handle = sftp_string(&handle.to_be_bytes());
+    let len = (SFTP_READ_LEN as u32).to_be_bytes();
+    sftp_request(SFTP_READ, &[&handle, &[0; 8], &len])
+}
+
+fn sftp_path_request(kind: u8, path: &str) -> Vec<u8> {
+    sftp_request(kind, &[&sftp_string(path.as_bytes()), &[0; 4]])
+}
+
+fn sftp_handler() -> MimicHandler {
+    let mut handler = handler_with(Config::default(), Arc::default());
+    handler.scp = None;
+    handler.sftp = Some(SftpSession::new());
+    handler
+}
+
+#[tokio::test]
+async fn no_sftp_request_runs_once_the_session_time_is_up() {
+    let mut handler = sftp_handler();
+    let later = Instant::now() + Duration::from_secs(600);
+    let exists = |handler: &mut MimicHandler, path: &str| {
+        let shell = handler.shell();
+        shell.vfs.resolve(shell.cwd, path).is_some()
+    };
+
+    handler.run_sftp_batch(&sftp_path_request(SFTP_MKDIR, "/tmp/early"), later);
+    handler.session_deadline = Instant::now();
+    let ran = handler.run_sftp_batch(&sftp_path_request(SFTP_MKDIR, "/tmp/late"), later);
+
+    assert!(ran.is_none());
+    assert!(exists(&mut handler, "/tmp/early"));
+    assert!(!exists(&mut handler, "/tmp/late"));
+}
+
+#[tokio::test]
+async fn a_running_sftp_batch_stops_when_the_session_time_is_up() {
+    let mut handler = sftp_handler();
+    let shell = handler.shell();
+    let tmp = shell.vfs.resolve(shell.cwd, "/tmp").expect("/tmp");
+    for link in 0..40 {
+        let target = format!("{}l{}", "./".repeat(2040), link + 1);
+        shell.vfs.add_symlink(tmp, &format!("l{link}"), &target);
+    }
+    let packet = sftp_path_request(SFTP_STAT, "/tmp/l0").repeat(500);
+
+    handler.session_deadline = Instant::now() + Duration::from_millis(5);
+    let later = Instant::now() + Duration::from_secs(600);
+    let ran = handler.run_sftp_batch(&packet, later);
+    assert!(ran.is_none_or(|(_, requests_left)| requests_left));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn sftp_requests_do_not_hold_up_other_tasks() {
+    let session = tokio::spawn(async {
+        let mut handler = sftp_handler();
+        let request = sftp_path_request(SFTP_STAT, "/etc");
+        let other = tokio::spawn(async {});
+        let started = Instant::now();
+        while !other.is_finished() && started.elapsed() < Duration::from_secs(20) {
+            handler.run_sftp_batch(&request, Instant::now());
+        }
+        other.is_finished()
+    });
+    assert!(session.await.expect("session task"), "the worker was held");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn scp_data_does_not_hold_up_other_tasks() {
+    let session = tokio::spawn(async {
+        let mut handler = handler_with(Config::default(), Arc::default());
+        let other = tokio::spawn(async {});
+        let started = Instant::now();
+        while !other.is_finished() && started.elapsed() < Duration::from_secs(20) {
+            handler.run_scp(b"E\n", started);
+        }
+        other.is_finished()
+    });
+    assert!(session.await.expect("session task"), "the worker was held");
+}
+
+fn times_off_the_reactor(work: impl FnOnce()) -> usize {
+    let before = LEFT_THE_REACTOR.get();
+    work();
+    LEFT_THE_REACTOR.get() - before
+}
+
+fn sftp_hops(handler: &mut MimicHandler, packet: &[u8]) -> usize {
+    let later = Instant::now() + AMPLE_TIME;
+    times_off_the_reactor(|| {
+        handler.run_sftp_batch(packet, later);
+    })
+}
+
+fn scp_hops(handler: &mut MimicHandler, packet: &[u8]) -> usize {
+    let later = Instant::now() + AMPLE_TIME;
+    times_off_the_reactor(|| {
+        handler.run_scp(packet, later);
+    })
+}
+
+const MIB: usize = 1024 * 1024;
+
+#[tokio::test]
+async fn ordinary_sftp_packets_stay_on_the_reactor() {
+    let mut handler = sftp_handler();
+    let open = [
+        sftp_open("/tmp/up", SFTP_FOR_WRITING),
+        sftp_open("/etc/passwd", SFTP_FOR_READING),
+    ];
+    assert_eq!(sftp_hops(&mut handler, &open.concat()), 1);
+
+    let append = sftp_write(1, &[7; 4096]);
+    let (head, tail) = append.split_at(100);
+    for packet in [head, tail, &sftp_read(2), &sftp_read(2).repeat(32)] {
+        assert_eq!(sftp_hops(&mut handler, packet), 0);
+    }
+}
+
+#[tokio::test]
+async fn expensive_sftp_packets_leave_the_reactor() {
+    let mut handler = sftp_handler();
+    let opens: Vec<u8> = (0..4)
+        .flat_map(|n| sftp_open(&format!("/tmp/{n}"), SFTP_FOR_WRITING))
+        .chain(sftp_open("/etc/passwd", SFTP_FOR_READING))
+        .collect();
+    sftp_hops(&mut handler, &opens);
+
+    let gaps_that_add_up: Vec<u8> = (1..=3)
+        .flat_map(|handle| sftp_write_at(handle, MIB / 3, b"x"))
+        .collect();
+    let one_large_gap = sftp_write_at(4, 7 * MIB, b"x");
+    for packet in [
+        gaps_that_add_up,
+        one_large_gap,
+        sftp_read(5).repeat(33),
+        [sftp_read(5), sftp_path_request(SFTP_STAT, "/etc")].concat(),
+        sftp_close(4),
+        sftp_read(99),
+        (512 * 1024_u32).to_be_bytes().to_vec(),
+    ] {
+        assert_eq!(sftp_hops(&mut handler, &packet), 1);
+    }
+}
+
+#[tokio::test]
+async fn the_first_sftp_packet_builds_the_shell_off_the_reactor() {
+    let mut handler = sftp_handler();
+    assert_eq!(sftp_hops(&mut handler, &[0]), 1);
+    assert_eq!(sftp_hops(&mut handler, &[0]), 0);
+}
+
+#[tokio::test]
+async fn a_large_upload_rarely_leaves_the_reactor() {
+    const CHUNK: usize = 32 * 1024;
+    let chunk = [7; CHUNK];
+    let size = 9 * MIB;
+
+    let mut handler = sftp_handler();
+    sftp_hops(&mut handler, &sftp_open("/tmp/up", SFTP_FOR_WRITING));
+    let sftp: usize = (0..size / CHUNK)
+        .map(|n| sftp_hops(&mut handler, &sftp_write_at(1, n * CHUNK, &chunk)))
+        .sum();
+
+    let mut handler = handler_with(Config::default(), Arc::default());
+    scp_hops(&mut handler, format!("C0644 {size} up\n").as_bytes());
+    let scp: usize = (0..size / CHUNK)
+        .map(|_| scp_hops(&mut handler, &chunk))
+        .sum();
+
+    assert_eq!((sftp, scp), (3, 3), "only to move a buffer over 1 MiB");
+}
+
+#[tokio::test]
+async fn only_scp_data_within_a_file_stays_on_the_reactor() {
+    let dir = TestDir::new("scp-reactor");
+    let mut handler = test_handler(dir.path().to_path_buf(), 1024);
+    for (packet, hops) in [
+        (&b"C0644 4 a\n"[..], 1),
+        (b"12", 0),
+        (b"34", 0),
+        (b"\0", 1),
+        (b"C0644 2 b\n", 1),
+        (b"12\0", 1),
+        (b"C0644 900000 c\n", 1),
+        (&[7; 64 * 1024], 0),
+        (&[7; 64 * 1024 + 1], 1),
+    ] {
+        assert_eq!(scp_hops(&mut handler, packet), hops);
+    }
+}
+
+#[tokio::test]
+async fn scp_files_past_the_packet_time_wait_but_a_slow_last_file_does_not_count() {
+    let dir = TestDir::new("scp-packet-time");
+    let mut handler = test_handler(dir.path().to_path_buf(), 1024);
+    let later = Instant::now() + Duration::from_secs(600);
+    let packet = b"C0644 1 a\n1\0C0644 1 b\n2\0C0644 1 c\n3\0";
+
+    assert_eq!(handler.run_scp(packet, later), (vec![0; 6], false));
+    assert_eq!(disk_usage(dir.path()), 3);
+
+    let overdue = Instant::now();
+    assert_eq!(handler.run_scp(packet, overdue), (vec![0; 2], true));
+    assert_eq!(handler.run_scp(&packet[..12], overdue), (vec![0; 2], false));
+}
+
+#[tokio::test]
+async fn scp_stops_at_the_session_deadline_and_keeps_the_unfinished_upload() {
+    let dir = TestDir::new("scp-expiry");
+    let mut handler = test_handler(dir.path().to_path_buf(), 1024);
+    let later = Instant::now() + Duration::from_secs(600);
+
+    handler.run_scp(b"C0644 100 a\npartial", later);
+    handler.session_deadline = Instant::now();
+    let (acks, data_left) = handler.run_scp(b" and late", later);
+    assert!(acks.is_empty() && data_left);
+    drop(handler);
+
+    let stored = std::fs::read(dir.path().join(sha256_hex(b"partial")));
+    assert_eq!(stored.expect("quarantined"), b"partial");
+    assert_eq!(disk_usage(dir.path()), 7);
+}
+
+#[tokio::test]
+async fn scp_files_past_the_packet_time_close_the_channel() {
+    let (_handle, mut channel, dir) =
+        channel_with_packet_time("scp-overdue", Duration::ZERO, AMPLE_WINDOW).await;
+    channel.exec(true, "scp -t /tmp").await.expect("exec");
+    read_bytes(&mut channel, 1).await;
+
+    let packet = b"C0644 1 a\n1\0C0644 1 b\n2\0";
+    channel.data(&packet[..]).await.expect("send files");
+    let (acks, status) = drain_until_closed(&mut channel).await;
+    assert_eq!(acks, [0, 0], "one file is acknowledged");
+    assert_eq!(status, Some(0));
+    assert_eq!(disk_usage(&dir.path().join("quarantine")), 1);
+}
+
+async fn sftp_session(
+    tag: &str,
+    transfer_packet_time: Duration,
+    window_size: u32,
+) -> (ClientHandle, ClientChannel, TestDir) {
+    let (handle, channel, dir) =
+        channel_with_packet_time(tag, transfer_packet_time, window_size).await;
+    channel.request_subsystem(true, "sftp").await.expect("sftp");
+    (handle, channel, dir)
+}
+
+async fn channel_with_packet_time(
+    tag: &str,
+    transfer_packet_time: Duration,
+    window_size: u32,
+) -> (ClientHandle, ClientChannel, TestDir) {
+    let dir = TestDir::new(tag);
+    let config = Config {
+        quarantine_dir: dir.path().join("quarantine"),
+        ..Config::default()
+    };
+    let keys = crate::network::hostkey::load_or_create(&dir.path().join("host_keys"));
+    let server_config = Arc::new(server::server_config(&config, keys.expect("host keys")));
+    let mut handler = handler_with(config, Arc::default());
+    handler.scp = None;
+    handler.transfer_packet_time = transfer_packet_time;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let port = listener.local_addr().expect("local addr").port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        server::run_session(server_config, stream, handler).await;
+    });
+
+    let mut client_config = russh::client::Config::default();
+    client_config.window_size = window_size;
+    let mut handle = connect(port, client_config).await;
+    let login = handle.authenticate_password("root", "hunter2").await;
+    assert!(login.expect("auth request").success());
+    let channel = open_channel(&handle).await;
+    (handle, channel, dir)
+}
+
+const AMPLE_TIME: Duration = Duration::from_secs(600);
+const AMPLE_WINDOW: u32 = 64 * 1024 * 1024;
+
+async fn read_bytes(channel: &mut ClientChannel, len: usize) -> Vec<u8> {
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while seen.len() < len {
+            match channel.wait().await.expect("channel stays open") {
+                russh::ChannelMsg::Data { ref data } => seen.extend_from_slice(data),
+                russh::ChannelMsg::Close => panic!("channel closed"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("replies arrive");
+    assert_eq!(seen.len(), len);
+    seen
+}
+
+async fn open_uploaded_file_for_reading(channel: &mut ClientChannel) {
+    channel
+        .data(&sftp_open("/tmp/a", SFTP_FOR_WRITING)[..])
+        .await
+        .expect("open");
+    channel
+        .data(&sftp_write(1, &[7; SFTP_READ_LEN])[..])
+        .await
+        .expect("write");
+    let rest = [sftp_close(1), sftp_open("/tmp/a", SFTP_FOR_READING)].concat();
+    channel.data(&rest[..]).await.expect("close and reopen");
+    read_bytes(channel, 2 * SFTP_HANDLE_LEN + 2 * SFTP_STATUS_LEN).await;
+}
+
+#[tokio::test]
+async fn all_sftp_requests_in_one_packet_are_answered_without_further_input() {
+    let (_handle, mut channel, dir) = sftp_session("sftp-batches", AMPLE_TIME, AMPLE_WINDOW).await;
+    open_uploaded_file_for_reading(&mut channel).await;
+
+    let reads = 40;
+    channel
+        .data(&sftp_read(2).repeat(reads)[..])
+        .await
+        .expect("send reads");
+    read_bytes(&mut channel, reads * SFTP_DATA_LEN).await;
+
+    let uploads: Vec<u8> = [(3, b"one"), (4, b"two")]
+        .iter()
+        .flat_map(|&(handle, data)| {
+            [
+                sftp_open("/tmp/b", SFTP_FOR_WRITING),
+                sftp_write(handle, data),
+                sftp_close(handle),
+            ]
+            .concat()
+        })
+        .collect();
+    channel.data(&uploads[..]).await.expect("send uploads");
+    read_bytes(&mut channel, 2 * SFTP_HANDLE_LEN + 4 * SFTP_STATUS_LEN).await;
+    for data in [b"one", b"two"] {
+        let stored = dir.path().join("quarantine").join(sha256_hex(data));
+        assert_eq!(std::fs::read(stored).expect("quarantined"), data);
+    }
+}
+
+#[tokio::test]
+async fn replies_to_one_sftp_packet_are_capped_for_a_peer_with_a_huge_window() {
+    let (_handle, mut channel, _dir) = sftp_session("sftp-replies", AMPLE_TIME, AMPLE_WINDOW).await;
+    open_uploaded_file_for_reading(&mut channel).await;
+
+    let reads = 2 * MAX_PENDING_OUTPUT_BYTES / SFTP_DATA_LEN;
+    channel
+        .data(&sftp_read(2).repeat(reads)[..])
+        .await
+        .expect("send reads");
+    let (seen, status) = drain_until_closed(&mut channel).await;
+    assert_eq!(status, Some(0));
+    assert!(seen.len() < reads * SFTP_DATA_LEN, "{} bytes", seen.len());
+}
+
+#[tokio::test]
+async fn sftp_requests_past_the_packet_time_close_the_channel_and_keep_the_upload() {
+    let (_handle, mut channel, dir) =
+        sftp_session("sftp-packet-time", Duration::ZERO, AMPLE_WINDOW).await;
+    for (request, reply_len) in [
+        (sftp_open("/tmp/cut", SFTP_FOR_WRITING), SFTP_HANDLE_LEN),
+        (sftp_write(1, b"partial"), SFTP_STATUS_LEN),
+    ] {
+        channel.data(&request[..]).await.expect("send request");
+        read_bytes(&mut channel, reply_len).await;
+    }
+
+    let two_requests = sftp_path_request(SFTP_MKDIR, "/tmp/x").repeat(2);
+    channel.data(&two_requests[..]).await.expect("send packet");
+    let (seen, status) = drain_until_closed(&mut channel).await;
+    assert_eq!(seen.len(), SFTP_STATUS_LEN, "one request is answered");
+    assert_eq!(status, Some(0));
+
+    let stored: Vec<_> = std::fs::read_dir(dir.path().join("quarantine"))
+        .expect("quarantine dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(stored, [sha256_hex(b"partial").as_str()]);
+}
+
+#[tokio::test]
+async fn data_behind_a_closed_sftp_channel_is_not_run_as_shell_input() {
+    let (_handle, mut channel, _dir) = sftp_session("sftp-late-data", Duration::ZERO, 1000).await;
+    for request in [
+        sftp_open("/tmp/a", SFTP_FOR_WRITING),
+        sftp_write(1, &[7; SFTP_READ_LEN]),
+        sftp_close(1),
+        sftp_open("/tmp/a", SFTP_FOR_READING),
+        sftp_read(2).repeat(2),
+        b"echo ran''here\n".to_vec(),
+    ] {
+        channel.data(&request[..]).await.expect("send data");
+    }
+
+    let (seen, _) = drain_until_closed(&mut channel).await;
+    assert!(!String::from_utf8_lossy(&seen).contains("ranhere"));
 }

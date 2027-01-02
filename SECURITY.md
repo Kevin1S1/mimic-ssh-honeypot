@@ -40,17 +40,18 @@ Even if thousands of malware samples are uploaded, they are safely written as in
 ### 6. Denial of Service (DoS) Resilience
 MIMIC limits what one line, session or source can use:
 - **Connection limits** shed TCP floods before SSH crypto is even negotiated.
-- **VFS limits** cap each filesystem tree to 2,000 nodes and 8 MiB of total file content, preventing RAM exhaustion from recursive `mkdir` loops or `cp`-amplifying an SCP upload (the quarantine store keeps the configured upload capture, so no forensic data is lost). Output redirection (`cmd > file`) writes through the same cap, and a refused write is reported to the client as `No space left on device` rather than being silently dropped.
+- **VFS limits** cap each filesystem tree to 2,000 nodes and 8 MiB of total file content and names, preventing RAM exhaustion from recursive `mkdir` loops or `cp`-amplifying an SCP upload (the quarantine store keeps the configured upload capture, so no forensic data is lost). Output redirection (`cmd > file`) writes through the same cap, and a refused write is reported to the client as `No space left on device` rather than being silently dropped.
 - **Environment limits** cap the number of variables (256) and the length of each name (256 bytes) and value (4096 bytes).
 - **Per-command output cap** (`MAX_COMMAND_OUTPUT_BYTES = 1 MiB`) truncates any single command's output at the dispatch layer, preventing memory amplification from `cat`/`find`/`grep` on large VFS content. The cap is shared between the command's stdout and stderr, so splitting what it writes across the two streams cannot buy a second helping. The same ceiling applies to a whole command line, so chaining (`cat big; cat big; …`) cannot multiply it by the number of segments the 4096-byte input limit allows; to the command-substitution output and variable values one line may splice into itself (`echo $(cat big)$(cat big)…`), here-document bodies included, which glob expansion draws on as well, since symlinks let a short pattern match exponentially often, and so does `~`, whose value the client sets through `HOME`; and to the stderr those substitutions accumulate on the way, which is held for the outer line rather than spliced into the value.
 - **Time per line.** The caps above count dispatches and output, not work: hashing one file a thousand times is a single dispatch that prints little. A submitted line is therefore cut off after 2 s (`Shell::MAX_LINE_TIME`), checked at every dispatch, redirect, expansion, variable assignment, file read, directory walk and symlink followed. Parsing happens between those checks, so its cost is bounded up front: a line longer than 256 KiB, or one whose unclosed substitutions would take more than 16 MiB of scanning, is refused as if the system were out of processes. This matters for lines inside a script, which the 4096-byte input limit does not cover. Commands also run off the async worker, so the accept loop and other sessions keep going meanwhile.
 - **Time for line editing.** The Tab completions and history searches (Ctrl-R) in one packet share 500 ms (`MAX_EDITING_TIME`) and run off the async worker, like commands. One that runs out of time looks the same as one without a match, so neither a partial listing nor a wrong match reaches the client.
+- **Time for SFTP and SCP.** The SFTP requests or SCP files in one packet share 2 s (`MAX_TRANSFER_PACKET_TIME`), which includes hashing and storing finished uploads. They run off the async worker, except for packets that only continue a transfer: SFTP reads and writes that together fill or move at most 1 MiB, counting at least 32 KiB for each, and up to 64 KiB of data within an SCP file. Only when a client disconnects are its unfinished uploads stored on it; they are limited by the buffer sizes below. The time is checked between requests or files, so one that has started is finished. If more are left when the time is up, the channel is closed and unfinished uploads are quarantined. The same happens when the SFTP replies to one packet pass 8 MiB. Each upload is stored before the next request or file is handled, so finished uploads do not pile up in memory.
 - **Event budget per line.** Commands run by a script, downloads and password changes are held in memory until the line ends and then logged. Each text is cut at 4096 bytes and one line may add at most 1 MiB; what does not fit is counted in a `captures_dropped` event.
 - **Log size.** `logging.max_total_bytes` stops file logging at a total size. Retention alone bounds only the age of the files.
 - **Command-substitution nesting cap.** `$(…)` and `$((…))` recurse during expansion, before any command is dispatched, so the shell checks the command-nesting cap (`MAX_NESTED_COMMANDS = 16`) itself rather than relying on `dispatch` to notice. A deeply nested line (`$($($(…)))`) would otherwise overflow the stack and abort the whole daemon rather than one session.
 - **One active channel per connection** prevents SSH channel floods from bypassing the connection limiter and keeps connection-scoped shell/SCP state isolated. A new channel may open after the active one closes.
 - **Idle timeout** — a connection without traffic is closed after `idle_timeout_secs` (default 300).
-- **Absolute session lifetime cap** (`max_session_secs`) wraps every session, so a client cannot hold resources indefinitely with periodic keep-alive traffic. The clock starts when the connection is accepted. Once the time is up, lines that have arrived but are still waiting no longer run, and the client is told to disconnect. A session that has not ended 5 s later is dropped together with its connection slot, even if the client does not cooperate. Work already in progress is finished first; for a line that is at most 2 s.
+- **Absolute session lifetime cap** (`max_session_secs`) wraps every session, so a client cannot hold resources indefinitely with periodic keep-alive traffic. The clock starts when the connection is accepted. Once the time is up, lines, SFTP requests and SCP files that have arrived but are still waiting no longer run, and the client is told to disconnect. A session that has not ended 5 s later is dropped together with its connection slot, even if the client does not cooperate. Work already in progress is finished first; for a line that is at most 2 s.
 - **Login grace time** — a connection that has not logged in within 120 s is disconnected (Debian sshd's `LoginGraceTime`), so clients that never authenticate cannot camp on the connection slots for the full session lifetime and blind the sensor.
 - **Line-editor bounds** cap the interactive input line (4096 bytes) and per-session command history (1000 entries), so the readline emulation cannot be driven into unbounded memory growth. One-shot `exec` commands are capped at the same 4096 bytes, so an oversized exec request cannot bloat the logs or parser.
 - **Per-session crash isolation**: each connection runs in its own task; a panic in one session cannot take down the listener. This depends on unwinding, so the release profile deliberately does **not** set `panic = "abort"` — under abort there would be nothing for `tokio::spawn` to contain and any panic would kill every session at once. Note that a stack overflow aborts regardless of panic strategy, which is why recursion depth and the acyclic-arena invariant are enforced separately.
@@ -104,7 +105,7 @@ The compiler does not enforce this boundary, since any Rust module can import `s
 | T3 | Memory-safety exploit | Malformed packets, parser edge cases | `#![forbid(unsafe_code)]` in this crate; Rust ownership; unit tests covering malformed UTF-8, control-byte floods, oversized lines and truncated packets in the line editor and the SFTP/SCP decoders | Unknown bug in a dependency |
 | T4 | Pivot / DDoS amplification | `wget`/`curl`/`ping`/`nc`, or a `python3`/`perl` socket one-liner, aimed at an attacker host | Network commands are faked; no real socket opened. Endpoints are logged, never contacted | None by design |
 | T5 | Disk exhaustion | SCP / SFTP upload flood | Size-capped, SHA-256 content-addressed (dedup), filename sanitised (separators → `_`, then `..` → `_`, control bytes dropped), written `0600` non-exec, per-session quarantine disk-write cap (`max_upload_bytes` × 32), global quarantine disk-usage cap (`quarantine_max_total_bytes`) | Bounded per session and globally; purged by daily reset |
-| T6 | RAM exhaustion | Recursive `mkdir`, `cp`-amplified uploads, huge env, long lines, history, large command output, SSH channel flood | Shipped defaults cap connections at 32 globally/4 per IP under a 1 GiB process ceiling; each connection permits one active channel; VFS ≤ 2k nodes and ≤ 8 MiB content bytes; uploads ≤ 8 MiB; bounded env, command line (4096, interactive and exec) and history (1000); per-command output capped at 1 MiB (`MAX_COMMAND_OUTPUT_BYTES`) in dispatch | Bounded per session and by deployment memory controls |
+| T6 | RAM exhaustion | Recursive `mkdir`, `cp`-amplified uploads, huge env, long lines, history, large command output, SSH channel flood | Shipped defaults cap connections at 32 globally/4 per IP under a 1 GiB process ceiling; each connection permits one active channel; VFS ≤ 2k nodes and ≤ 8 MiB content bytes; uploads ≤ 8 MiB; bounded env, command line (4096, interactive, exec and the `:` line of `vi`) and history (1000); per-command output capped at 1 MiB (`MAX_COMMAND_OUTPUT_BYTES`) in dispatch | Bounded per session and by deployment memory controls |
 | T7 | Connection flood | TCP/SSH flood | Per-IP + global caps enforced at accept time, before crypto | Bounded by OS accept rate |
 | T8 | Hung / zombie sessions | Slowloris, idle hold, unauthenticated slot camping | Idle timeout + 120 s login grace time + absolute `max_session_secs` cap | Bounded |
 | T9 | Daemon crash via one session | Panic-inducing input | Each session isolated in its own task; release builds unwind (no `panic = "abort"`) so a panicking session is contained and the listener survives | Bounded to one session; a stack overflow still aborts the process, so unbounded recursion is prevented separately (acyclic arena, depth caps) |
@@ -133,15 +134,17 @@ files, so this table is the place to check them. Paths are relative to `src/`:
 | Global connections | 32 (`max_sessions`) | `network/limiter.rs` | Connection flood |
 | Per-IP connections | 4 (`per_ip_connections`) | `network/limiter.rs` | Single-source flood |
 | Active channels per connection | 1 | `network/ssh/mod.rs` | Channel flood past the limiter |
+| Packet size and initial window a client asks for | at least 256 bytes, or the channel is refused | `network/ssh/mod.rs` | Output split into tiny packets that cost far more than their content |
 | Auth attempts per connection | 6 | `config.rs`, `network/ssh/server.rs` | Password spraying on one socket |
 | Idle time | 300 s (`idle_timeout_secs`) | `network/ssh/server.rs` | Dead connections holding slots |
 | Session lifetime | 1800 s (`max_session_secs`), then up to 5 s to disconnect | `network/ssh/server.rs` watchdog, `network/ssh/mod.rs`, `network/ssh/input.rs` | Indefinite resource hold |
 | Logins remembered for `accept_after` | 4,096 entries per table, hashed | `network/ssh/logins.rs` | Memory growth from many sources or credentials |
 | Login grace time | 120 s | `network/ssh/server.rs` watchdog | Unauthenticated slot exhaustion |
-| Command line (interactive and exec) | 4096 bytes | `network/ssh/mod.rs`, `network/ssh/input.rs`, `shell/line.rs` | Parser/log bloat |
+| Command line (interactive, exec and the `:` line of `vi`) | 4096 bytes | `network/ssh/mod.rs`, `network/ssh/input.rs`, `network/ssh/screen.rs`, `shell/line.rs` | Parser/log bloat |
 | Commands one line may dispatch | 100,000 | `commands/mod.rs` | Scripts that call themselves several times per line |
 | Time one line may run | 2 s | `shell/mod.rs`, `vfs/mod.rs` | CPU burn that dispatch and output caps do not see |
 | Time for the Tab completions and history searches in one packet | 500 ms | `network/ssh/mod.rs`, `shell/complete.rs`, `shell/line.rs` | CPU burn from keys that are not part of a submitted line |
+| Time for the SFTP requests or SCP files in one packet | 2 s, then channel close | `network/ssh/mod.rs`, `network/ssh/input.rs`, `network/sftp.rs` | Many expensive requests or tiny files in one packet |
 | Line of a script | 256 KiB, 16 MiB of scanning for unclosed `$(` | `shell/exec.rs` | Parser CPU burn between two time checks |
 | File name a pattern is matched against | 255 bytes (`NAME_MAX`) | `shell/glob.rs` | Quadratic backtracking |
 | Pause one line may ask for (`sleep`) | 30 s | `shell/mod.rs` | Sessions parked without reading input |
@@ -150,7 +153,7 @@ files, so this table is the place to check them. Paths are relative to `src/`:
 | Text one line may splice in (`$(…)`, variables, globs, `~`) | 1 MiB | `shell/expand.rs`, `shell/glob.rs` | Short lines that expand to huge ones |
 | Shell history | 1000 entries | `network/ssh/mod.rs`, `shell/line.rs`, `shell/mod.rs` | Per-session growth |
 | Environment | 256 vars × 4096 bytes | `shell/env.rs` | `export` flood |
-| Environment sent by the SSH client | 32 vars × 256 bytes | `network/ssh/mod.rs`, `network/ssh/terminal.rs` | `env` request flood |
+| Environment sent by the SSH client | 32 vars, name and value 256 characters each | `network/ssh/mod.rs`, `network/ssh/terminal.rs` | `env` request flood |
 | Client version string kept for the log | 255 bytes | `network/ssh/banner.rs` | Endless first line |
 | Command output (stdout + stderr, shared) | 1 MiB | `commands/mod.rs` dispatch | Output amplification |
 | Shell, exec, screen and SCP output not yet read by the peer | 8 MiB, then disconnect | `network/ssh/mod.rs` | A peer that withholds its SSH window |
@@ -162,16 +165,21 @@ files, so this table is the place to check them. Paths are relative to `src/`:
 | Nesting inside `$((…))` | 32 | `shell/arith.rs` | Stack overflow (aborts the process) |
 | VFS nodes | 2,000 | `vfs/mod.rs` | Recursive `mkdir` |
 | VFS tree depth | 128 | `vfs/mod.rs` | Stack overflow in recursive walkers (aborts the process) |
-| VFS content | 8 MiB | `vfs/create.rs` | Upload/`cp` amplification |
+| VFS content, names and link targets included | 8 MiB | `vfs/create.rs`, `vfs/mutate.rs` | Upload/`cp` amplification |
 | VFS copy depth | 64 | `vfs/mutate.rs` | Deep-copy recursion |
-| Symlinks followed per path lookup | 40 in total, each target up to 4095 bytes | `vfs/lookup.rs` | Symlink loops, lookups that cost far more than their path |
+| Symlinks followed per path lookup | 40 in total, each target up to 4095 bytes | `vfs/lookup.rs`, `vfs/create.rs` | Symlink loops, lookups that cost far more than their path |
 | Heredoc body | 1 MiB | `shell/pending.rs` | Unbounded line accumulation |
 | Upload size | 8 MiB (`max_upload_bytes`) | `network/scp.rs`, `network/sftp.rs` | Single-file exhaustion |
 | SFTP handles per session | 64 | `network/sftp.rs` | Handle flood |
+| SFTP directory listings held open per session | 16 MiB | `network/sftp.rs` | Many open copies of a directory with long names |
 | SFTP buffered bytes per session | `max_upload_bytes` × 2 | `network/sftp.rs` | Sparse-write amplification across handles |
-| SFTP response per `feed()` | 1 MiB | `network/sftp.rs` | Pipelined-read amplification |
+| SFTP replies built before they are passed on | 1 MiB, plus the reply that crosses it | `network/sftp.rs` | Pipelined-read amplification |
+| SFTP replies to one packet | 8 MiB, then channel close | `network/ssh/input.rs` | Pipelined reads with a huge window |
+| SFTP and SCP uploads finished but not yet stored | 1 | `network/sftp.rs`, `network/scp.rs` | Many uploads in one packet |
+| SFTP path | 4095 bytes (`PATH_MAX`) | `network/sftp.rs` | Long paths and names kept per handle, node and reply |
 | SFTP packet | 256 KiB | `network/sftp.rs` | Oversized single packet |
 | SCP control line | 8 KiB | `network/scp.rs` | Unbounded control message |
+| SCP file and directory name | cut at 255 bytes (`NAME_MAX`) | `network/scp.rs` | Long paths repeated for every file |
 | SCP directory depth | 32 | `network/scp.rs` | Deep-tree recursion |
 | Quarantine disk writes per session | `max_upload_bytes` × 32 | `network/ssh/quarantine.rs` | Disk growth from many distinct payloads |
 | Quarantine size on disk | `quarantine_max_total_bytes` (default `max_upload_bytes` × 64) | `network/ssh/quarantine.rs` | Many sessions filling the disk together |

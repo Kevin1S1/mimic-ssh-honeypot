@@ -15,7 +15,7 @@ pub const DEFAULT_FILE_MODE: u32 = 0o644;
 const MAX_SYMLINKS_FOLLOWED: usize = 40;
 
 // PATH_MAX without its terminating NUL.
-const MAX_SYMLINK_TARGET_BYTES: usize = 4095;
+pub(crate) const MAX_SYMLINK_TARGET_BYTES: usize = 4095;
 
 const MAX_VFS_NODES: usize = 2_000;
 

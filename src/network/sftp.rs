@@ -1,8 +1,10 @@
 use super::digest::{finish_sha256_hex, sha256_hex};
+use super::{growth_cost, MAX_INLINE_COST};
 use crate::shell::Shell;
 use crate::vfs::{Metadata, NodeKind, Vfs, DEFAULT_FILE_MODE, S_IFDIR, S_IFREG};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 const SSH_FXP_INIT: u8 = 1;
 const SSH_FXP_VERSION: u8 = 2;
@@ -45,9 +47,16 @@ const SSH_FXF_WRITE: u32 = 0x00000002;
 const MAX_SFTP_PACKET_LEN: usize = 256 * 1024;
 const MAX_SFTP_HANDLES: usize = 64;
 
+// PATH_MAX without its terminating NUL.
+const MAX_PATH_BYTES: usize = 4095;
+
+// Not part of the `max_upload_bytes` budget, which may be configured too small
+// for an ordinary listing.
+const MAX_OPEN_LISTING_BYTES: usize = 16 * 1024 * 1024;
+
 const SFTP_SESSION_BUFFER_MULTIPLIER: u64 = 2;
 
-const MAX_SFTP_FEED_RESPONSE: usize = 1024 * 1024;
+const MAX_SFTP_BATCH_RESPONSE: usize = 1024 * 1024;
 const MAX_READ_CHUNK: usize = 32 * 1024;
 const MAX_DIR_ENTRIES_PER_READ: usize = 64;
 
@@ -72,10 +81,25 @@ pub struct SftpCompletedUpload {
     pub interrupted: bool,
 }
 
+pub struct SftpBatch {
+    pub replies: Vec<u8>,
+
+    pub uploads: Vec<SftpCompletedUpload>,
+
+    pub requests_left: bool,
+}
+
+type DirEntry = (String, String, Metadata, u64);
+
+fn held_bytes((name, long_name, ..): &DirEntry) -> usize {
+    size_of::<DirEntry>() + name.capacity() + long_name.capacity()
+}
+
 enum SftpHandle {
     Dir {
-        entries: Vec<(String, String, Metadata, u64)>,
+        entries: Vec<DirEntry>,
         offset: usize,
+        bytes: usize,
     },
     ReadFile {
         data: Vec<u8>,
@@ -134,20 +158,85 @@ impl SftpSession {
             .min(usize::MAX as u64) as usize
     }
 
+    fn open_listing_bytes(&self) -> usize {
+        self.handles
+            .values()
+            .map(|handle| match handle {
+                SftpHandle::Dir { bytes, .. } => *bytes,
+                _ => 0,
+            })
+            .sum()
+    }
+
     fn can_buffer(&self, extra: usize, max_upload_bytes: u64) -> bool {
         self.buffered_bytes.saturating_add(extra) <= Self::buffer_cap(max_upload_bytes)
     }
 
-    pub fn feed(
+    pub fn buffer(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    /// Whether all requests waiting together are cheap enough for the async
+    /// worker. The costs are summed, because one packet can carry many requests
+    /// that are harmless on their own.
+    pub fn is_light(&self, max_upload_bytes: u64) -> bool {
+        let mut cursor = self.buf.as_slice();
+        let mut cost = 0;
+        while let Some(len) = get_u32(&mut cursor) {
+            let len = len as usize;
+            if len > MAX_SFTP_PACKET_LEN {
+                return false;
+            }
+            let Some((request, rest)) = cursor.split_at_checked(len) else {
+                break;
+            };
+            let Some(request_cost) = self.inline_cost(request, max_upload_bytes) else {
+                return false;
+            };
+            cost = (cost + MAX_READ_CHUNK).saturating_add(request_cost);
+            if cost > MAX_INLINE_COST {
+                return false;
+            }
+            cursor = rest;
+        }
+        true
+    }
+
+    /// The bytes a READ or WRITE fills or moves beyond its own data, or nothing
+    /// for a request that never runs on the async worker.
+    fn inline_cost(&self, request: &[u8], max_upload_bytes: u64) -> Option<usize> {
+        let (&kind, mut cursor) = request.split_first()?;
+        let _id = get_u32(&mut cursor)?;
+        let handle = self.handles.get(get_bytes(&mut cursor)?)?;
+        let offset = get_u64(&mut cursor)?;
+        match (kind, handle) {
+            (SSH_FXP_READ, SftpHandle::ReadFile { .. }) => Some(0),
+            (SSH_FXP_WRITE, SftpHandle::WriteFile { data, .. }) => {
+                let chunk = get_bytes(&mut cursor)?;
+                let end = offset
+                    .saturating_add(chunk.len() as u64)
+                    .min(max_upload_bytes);
+                Some(growth_cost(data, end))
+            }
+            _ => None,
+        }
+    }
+
+    /// Runs at least one complete request, then stops at the deadline, at
+    /// `MAX_SFTP_BATCH_RESPONSE` or at a completed upload. An upload no longer
+    /// counts towards `buffered_bytes`, so the caller has to store it before
+    /// the next request runs.
+    pub fn run_requests(
         &mut self,
         data: &[u8],
         shell: &mut Shell,
         max_upload_bytes: u64,
-    ) -> (Vec<u8>, Vec<SftpCompletedUpload>) {
+        deadline: Instant,
+    ) -> SftpBatch {
         let mut out = Vec::new();
         let mut completed = Vec::new();
 
-        self.buf.extend_from_slice(data);
+        self.buffer(data);
 
         let mut read_pos = 0;
         while self.buf.len() - read_pos >= 4 {
@@ -160,7 +249,8 @@ impl SftpSession {
 
             if pkt_len > MAX_SFTP_PACKET_LEN {
                 self.buf.clear();
-                return (out, completed);
+                read_pos = 0;
+                break;
             }
 
             if self.buf.len() - read_pos < 4 + pkt_len {
@@ -173,7 +263,10 @@ impl SftpSession {
             self.handle_packet(&pkt, shell, max_upload_bytes, &mut out, &mut completed);
             read_pos = pkt_end;
 
-            if out.len() >= MAX_SFTP_FEED_RESPONSE {
+            if out.len() >= MAX_SFTP_BATCH_RESPONSE
+                || !completed.is_empty()
+                || Instant::now() >= deadline
+            {
                 break;
             }
         }
@@ -182,7 +275,18 @@ impl SftpSession {
             self.buf.drain(0..read_pos);
         }
 
-        (out, completed)
+        SftpBatch {
+            replies: out,
+            uploads: completed,
+            requests_left: self.has_request_waiting(),
+        }
+    }
+
+    // An oversized packet counts as well: only `run_requests` discards it.
+    fn has_request_waiting(&self) -> bool {
+        let mut cursor = self.buf.as_slice();
+        get_u32(&mut cursor)
+            .is_some_and(|len| len as usize > MAX_SFTP_PACKET_LEN || cursor.len() >= len as usize)
     }
 
     pub fn into_pending_uploads(self, shell: &mut Shell) -> Vec<SftpCompletedUpload> {
@@ -203,9 +307,14 @@ impl SftpSession {
                     let (dir_path, _) = Vfs::split_path(&dest_path);
 
                     if let Some(parent) = shell.vfs.mkdir_p(dir_path, 0o755, shell.uid, shell.gid) {
-                        shell
-                            .vfs
-                            .add_file(parent, &name, data.clone(), mode, shell.uid, shell.gid);
+                        shell.vfs.add_file(
+                            parent,
+                            &name,
+                            data.as_slice(),
+                            mode,
+                            shell.uid,
+                            shell.gid,
+                        );
                     }
                     let payload_sha256 = payload_digest(hasher, out_of_order, &data);
                     completed.push(SftpCompletedUpload {
@@ -258,8 +367,7 @@ impl SftpSession {
 
         match msg_type {
             SSH_FXP_REALPATH => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -267,8 +375,7 @@ impl SftpSession {
                 put_name_pkt(out, id, &[(&canonical, &canonical, None)]);
             }
             SSH_FXP_STAT => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -282,8 +389,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_LSTAT => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -308,8 +414,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_OPENDIR => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -333,7 +438,10 @@ impl SftpSession {
                         let dotdot_long = format_dir_entry("..", &parent_meta, 4096, None);
                         entries.push(("..".to_string(), dotdot_long, parent_meta, 4096));
 
+                        let already_open = self.open_listing_bytes();
+                        let mut bytes = entries.iter().map(held_bytes).sum::<usize>();
                         if let Some(child_list) = shell.vfs.entries(dir_id) {
+                            entries.reserve_exact(child_list.len());
                             for (c_name, c_id) in child_list {
                                 let c_node = shell.vfs.node(c_id);
                                 let c_size = crate::commands::fs::node_size(c_node);
@@ -344,13 +452,25 @@ impl SftpSession {
                                     None
                                 };
                                 let long = format_dir_entry(&c_name, &c_meta, c_size, target);
-                                entries.push((c_name, long, c_meta, c_size));
+                                let entry = (c_name, long, c_meta, c_size);
+                                bytes += held_bytes(&entry);
+                                if already_open + bytes > MAX_OPEN_LISTING_BYTES {
+                                    put_status(out, id, SSH_FX_FAILURE, "Too many open handles");
+                                    return;
+                                }
+                                entries.push(entry);
                             }
                         }
 
                         let handle_bytes = self.alloc_handle();
-                        self.handles
-                            .insert(handle_bytes.clone(), SftpHandle::Dir { entries, offset: 0 });
+                        self.handles.insert(
+                            handle_bytes.clone(),
+                            SftpHandle::Dir {
+                                entries,
+                                offset: 0,
+                                bytes,
+                            },
+                        );
                         put_handle(out, id, &handle_bytes);
                     } else {
                         put_status(out, id, SSH_FX_FAILURE, "Not a directory");
@@ -364,7 +484,10 @@ impl SftpSession {
                     put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
                     return;
                 };
-                if let Some(SftpHandle::Dir { entries, offset }) = self.handles.get_mut(handle) {
+                if let Some(SftpHandle::Dir {
+                    entries, offset, ..
+                }) = self.handles.get_mut(handle)
+                {
                     if *offset >= entries.len() {
                         put_status(out, id, SSH_FX_EOF, "End of file");
                     } else {
@@ -382,8 +505,10 @@ impl SftpSession {
                 }
             }
             SSH_FXP_OPEN => {
-                let (Some(path), Some(pflags)) = (get_str(&mut cursor), get_u32(&mut cursor))
-                else {
+                let Some(path) = get_path(&mut cursor, out, id) else {
+                    return;
+                };
+                let Some(pflags) = get_u32(&mut cursor) else {
                     put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
                     return;
                 };
@@ -574,7 +699,7 @@ impl SftpSession {
                             shell.vfs.add_file(
                                 parent,
                                 &name,
-                                data.clone(),
+                                data.as_slice(),
                                 mode,
                                 shell.uid,
                                 shell.gid,
@@ -620,8 +745,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_SETSTAT => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let attrs = get_attrs(&mut cursor);
@@ -664,8 +788,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_REMOVE => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -686,8 +809,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_MKDIR => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let attrs = get_attrs(&mut cursor);
@@ -709,8 +831,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_RMDIR => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -740,9 +861,10 @@ impl SftpSession {
                 }
             }
             SSH_FXP_RENAME => {
-                let (Some(oldpath), Some(newpath)) = (get_str(&mut cursor), get_str(&mut cursor))
-                else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(oldpath) = get_path(&mut cursor, out, id) else {
+                    return;
+                };
+                let Some(newpath) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -766,8 +888,7 @@ impl SftpSession {
                 }
             }
             SSH_FXP_READLINK => {
-                let Some(path) = get_str(&mut cursor) else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(path) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -793,10 +914,10 @@ impl SftpSession {
                 }
             }
             SSH_FXP_SYMLINK => {
-                let (Some(linkpath), Some(targetpath)) =
-                    (get_str(&mut cursor), get_str(&mut cursor))
-                else {
-                    put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+                let Some(linkpath) = get_path(&mut cursor, out, id) else {
+                    return;
+                };
+                let Some(targetpath) = get_path(&mut cursor, out, id) else {
                     return;
                 };
                 let cwd_str = shell.vfs.path_of(shell.cwd);
@@ -995,6 +1116,19 @@ fn get_str<'a>(cursor: &mut &'a [u8]) -> Option<&'a str> {
     std::str::from_utf8(bytes).ok()
 }
 
+fn get_path<'a>(cursor: &mut &'a [u8], out: &mut Vec<u8>, id: u32) -> Option<&'a str> {
+    let Some(path) = get_str(cursor) else {
+        put_status(out, id, SSH_FX_BAD_MESSAGE, "Malformed packet");
+        return None;
+    };
+    // What sftp-server makes of ENAMETOOLONG.
+    if path.len() > MAX_PATH_BYTES {
+        put_status(out, id, SSH_FX_BAD_MESSAGE, "Bad message");
+        return None;
+    }
+    Some(path)
+}
+
 struct ParsedAttrs {
     permissions: Option<u32>,
     uid_gid: Option<(u32, u32)>,
@@ -1041,6 +1175,19 @@ mod tests {
 
     fn test_shell() -> Shell {
         Shell::new("root", "debian")
+    }
+
+    impl SftpSession {
+        fn feed(
+            &mut self,
+            data: &[u8],
+            shell: &mut Shell,
+            max_upload_bytes: u64,
+        ) -> (Vec<u8>, Vec<SftpCompletedUpload>) {
+            let deadline = Instant::now() + std::time::Duration::from_secs(600);
+            let batch = self.run_requests(data, shell, max_upload_bytes, deadline);
+            (batch.replies, batch.uploads)
+        }
     }
 
     fn make_pkt(pkt_type: u8, payload_fn: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
@@ -1496,5 +1643,215 @@ mod tests {
         assert_eq!(id, 42);
         let code = get_u32(&mut cur).unwrap();
         assert_eq!(code, SSH_FX_BAD_MESSAGE);
+    }
+
+    fn stat_pkt(id: u32, path: &str) -> Vec<u8> {
+        make_pkt(SSH_FXP_STAT, |p| {
+            put_u32(p, id);
+            put_str(p, path);
+        })
+    }
+
+    fn sparse_upload(handle: u32, max_upload_bytes: u64) -> Vec<u8> {
+        let handle = handle.to_be_bytes();
+        let mut packets = make_pkt(SSH_FXP_OPEN, |p| {
+            put_u32(p, 1);
+            put_str(p, "/tmp/sparse");
+            put_u32(p, SSH_FXF_WRITE);
+        });
+        packets.extend(make_pkt(SSH_FXP_WRITE, |p| {
+            put_u32(p, 2);
+            put_bytes(p, &handle);
+            put_u64(p, max_upload_bytes - 1);
+            put_bytes(p, b"x");
+        }));
+        packets.extend(make_pkt(SSH_FXP_CLOSE, |p| {
+            put_u32(p, 3);
+            put_bytes(p, &handle);
+        }));
+        packets
+    }
+
+    #[test]
+    fn a_finished_upload_is_handed_over_before_the_next_request_runs() {
+        const ROUNDS: u32 = 5;
+        let max_upload_bytes = 1024;
+        let later = Instant::now() + std::time::Duration::from_secs(600);
+        let mut session = SftpSession::new();
+        let mut shell = test_shell();
+        let packet: Vec<u8> = (1..=ROUNDS)
+            .flat_map(|handle| sparse_upload(handle, max_upload_bytes))
+            .collect();
+
+        let mut data = &packet[..];
+        for round in 1..=ROUNDS {
+            let batch = session.run_requests(data, &mut shell, max_upload_bytes, later);
+            data = &[];
+            assert_eq!(batch.uploads.len(), 1, "round {round}");
+            assert_eq!(batch.requests_left, round < ROUNDS, "round {round}");
+        }
+    }
+
+    #[test]
+    fn requests_past_the_deadline_wait_and_are_answered_with_the_same_bytes() {
+        let packet = [
+            stat_pkt(1, "/etc/hostname"),
+            stat_pkt(2, "/nonexistent"),
+            stat_pkt(3, "/etc"),
+        ]
+        .concat();
+        let mut shell = test_shell();
+        let (at_once, _) = SftpSession::new().feed(&packet, &mut shell, 1024);
+
+        let mut session = SftpSession::new();
+        let mut data = &packet[..];
+        let mut one_by_one = Vec::new();
+        for requests_left in [true, true, false] {
+            let batch = session.run_requests(data, &mut shell, 1024, Instant::now());
+            data = &[];
+            assert!(!batch.replies.is_empty(), "a batch runs one request");
+            assert_eq!(batch.requests_left, requests_left);
+            one_by_one.extend(batch.replies);
+        }
+        assert_eq!(one_by_one, at_once);
+    }
+
+    #[test]
+    fn an_oversized_packet_behind_a_stopped_batch_is_still_discarded() {
+        let mut packet = stat_pkt(1, "/etc");
+        put_u32(&mut packet, MAX_SFTP_PACKET_LEN as u32 + 1);
+        packet.extend([0; 100]);
+        let mut session = SftpSession::new();
+        let mut shell = test_shell();
+
+        let batch = session.run_requests(&packet, &mut shell, 1024, Instant::now());
+        assert!(batch.requests_left);
+        let batch = session.run_requests(&[], &mut shell, 1024, Instant::now());
+        assert!(!batch.requests_left);
+        assert!(session.buf.is_empty());
+    }
+
+    fn shell_with_dir(entries: usize, name_len: usize) -> Shell {
+        let mut shell = test_shell();
+        let dir = shell.vfs.mkdir_p("/srv/d", 0o755, 0, 0).expect("dir");
+        for i in 0..entries {
+            let name = format!("{i:0>name_len$}");
+            if shell.vfs.mkdir(dir, &name, 0o755, 0, 0) == dir {
+                break;
+            }
+        }
+        shell
+    }
+
+    fn open_dir(session: &mut SftpSession, shell: &mut Shell) -> bool {
+        let packet = make_pkt(SSH_FXP_OPENDIR, |p| {
+            put_u32(p, 1);
+            put_str(p, "/srv/d");
+        });
+        let (reply, _) = session.feed(&packet, shell, 1);
+        reply[4] == SSH_FXP_HANDLE
+    }
+
+    fn close(session: &mut SftpSession, shell: &mut Shell, handle: u32) {
+        let packet = make_pkt(SSH_FXP_CLOSE, |p| {
+            put_u32(p, 1);
+            put_bytes(p, &handle.to_be_bytes());
+        });
+        session.feed(&packet, shell, 1);
+    }
+
+    #[test]
+    fn open_directory_listings_share_a_memory_limit() {
+        let mut shell = shell_with_dir(40, 50 * 1024);
+        let mut session = SftpSession::new();
+        let opened = (0..MAX_SFTP_HANDLES)
+            .take_while(|_| open_dir(&mut session, &mut shell))
+            .count();
+
+        let copied: usize = session
+            .handles
+            .values()
+            .map(|handle| match handle {
+                SftpHandle::Dir { entries, .. } => {
+                    entries.iter().map(|e| e.0.len() + e.1.len()).sum()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert!(opened > 0);
+        assert!(copied <= MAX_OPEN_LISTING_BYTES, "{copied} bytes held");
+    }
+
+    #[test]
+    fn closing_a_directory_listing_frees_its_share_of_the_limit() {
+        let mut shell = shell_with_dir(40, 50 * 1024);
+        let mut session = SftpSession::new();
+        let opened = (0..MAX_SFTP_HANDLES)
+            .take_while(|_| open_dir(&mut session, &mut shell))
+            .count();
+        assert!(opened < MAX_SFTP_HANDLES, "the limit was never reached");
+
+        close(&mut session, &mut shell, 1);
+        assert!(open_dir(&mut session, &mut shell));
+        assert!(!open_dir(&mut session, &mut shell));
+    }
+
+    #[test]
+    fn a_full_directory_can_be_listed_several_times_at_once() {
+        for (name_len, listings) in [(20, 16), (255, 4)] {
+            let mut shell = shell_with_dir(2_000, name_len);
+            assert!(shell.vfs.is_full(shell.vfs.root()));
+            let mut session = SftpSession::new();
+            for listing in 1..=listings {
+                assert!(open_dir(&mut session, &mut shell), "listing {listing}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_request_with_a_path_past_path_max_fails() {
+        let mut shell = test_shell();
+        let mut reply_to = |kind: u8, paths: &[&str]| {
+            let packet = make_pkt(kind, |p| {
+                put_u32(p, 1);
+                for path in paths {
+                    put_str(p, path);
+                }
+                put_u32(p, SSH_FXF_WRITE);
+                put_u32(p, 0);
+            });
+            SftpSession::new().feed(&packet, &mut shell, 1024).0
+        };
+        let refusal = |code: u32, text: &str| {
+            let mut out = Vec::new();
+            put_status(&mut out, 1, code, text);
+            out
+        };
+        let longest = format!("/{}", "n".repeat(MAX_PATH_BYTES - 1));
+        let too_long = format!("{longest}n");
+
+        for kind in [
+            SSH_FXP_OPEN,
+            SSH_FXP_LSTAT,
+            SSH_FXP_SETSTAT,
+            SSH_FXP_OPENDIR,
+            SSH_FXP_REMOVE,
+            SSH_FXP_MKDIR,
+            SSH_FXP_RMDIR,
+            SSH_FXP_REALPATH,
+            SSH_FXP_STAT,
+            SSH_FXP_READLINK,
+        ] {
+            let failure = refusal(SSH_FX_BAD_MESSAGE, "Bad message");
+            assert_eq!(reply_to(kind, &[&too_long]), failure, "request {kind}");
+            assert_ne!(reply_to(kind, &[&longest]), failure, "request {kind}");
+        }
+        for kind in [SSH_FXP_RENAME, SSH_FXP_SYMLINK] {
+            let failure = refusal(SSH_FX_BAD_MESSAGE, "Bad message");
+            for paths in [[&too_long, "/tmp/b"], ["/etc/hostname", &too_long]] {
+                assert_eq!(reply_to(kind, &paths), failure, "request {kind}");
+            }
+            assert_ne!(reply_to(kind, &["/tmp/a", &longest]), failure);
+        }
     }
 }

@@ -1,5 +1,5 @@
 use super::terminal::{BACKSPACE, CTRL_C, CTRL_X, DELETE, ESC};
-use super::{encode_output, MimicHandler};
+use super::{encode_output, MimicHandler, MAX_COMMAND_LEN};
 use crate::shell::Screen;
 use russh::keys::ssh_encoding::bytes::Bytes;
 use russh::server::Session;
@@ -59,7 +59,7 @@ pub(super) fn vi_screen_input(hold: &mut ScreenHold, byte: u8) -> bool {
             BACKSPACE | DELETE => {
                 buf.pop();
             }
-            0x20..=0x7e => buf.push(byte as char),
+            0x20..=0x7e if buf.len() < MAX_COMMAND_LEN => buf.push(byte as char),
             _ => {}
         }
     } else if byte == b':' {

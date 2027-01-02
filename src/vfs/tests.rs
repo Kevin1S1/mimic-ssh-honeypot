@@ -220,7 +220,9 @@ fn byte_cap_bounds_total_content() {
 fn symlink_targets_count_toward_the_byte_cap() {
     let mut fs = Vfs::new();
     let root = fs.root();
-    let target = "t".repeat(MAX_VFS_BYTES / 4);
+    let target = "t".repeat(MAX_SYMLINK_TARGET_BYTES);
+    let nearly_full = vec![0u8; MAX_VFS_BYTES - 4 * target.len()];
+    assert_ne!(fs.add_file(root, "big", nearly_full, 0o644, 0, 0), root);
 
     for i in 0..3 {
         assert_ne!(fs.add_symlink(root, &format!("l{i}"), &target), root);
@@ -228,16 +230,42 @@ fn symlink_targets_count_toward_the_byte_cap() {
     assert_eq!(
         fs.add_symlink(root, "l3", &target),
         root,
-        "a fourth quarter-cap target, plus the names, exceeds the cap"
+        "a fourth target, plus the names, exceeds the cap"
     );
     assert!(fs.child(root, "l3").is_none());
 
-    let filler = vec![0u8; MAX_VFS_BYTES / 4];
+    let filler = vec![0u8; target.len()];
     assert_eq!(
         fs.add_file(root, "f", filler, 0o644, 0, 0),
         root,
         "file contents share the budget the targets used up"
     );
+}
+
+#[test]
+fn copied_symlink_targets_count_toward_the_byte_cap() {
+    let mut fs = Vfs::new();
+    let root = fs.root();
+    let target = "t".repeat(MAX_SYMLINK_TARGET_BYTES);
+    let nearly_full = vec![0u8; MAX_VFS_BYTES - 4 * target.len()];
+    fs.add_file(root, "big", nearly_full, 0o644, 0, 0);
+    let link = fs.add_symlink(root, "l", &target);
+
+    for copy in ["c0", "c1"] {
+        assert_ne!(fs.deep_copy(link, root, copy), root);
+    }
+    assert_eq!(fs.deep_copy(link, root, "c2"), root);
+    assert!(fs.child(root, "c2").is_none());
+}
+
+#[test]
+fn a_symlink_target_past_path_max_is_refused() {
+    let mut fs = Vfs::new();
+    let root = fs.root();
+    let longest = "t".repeat(MAX_SYMLINK_TARGET_BYTES);
+    assert_ne!(fs.add_symlink(root, "longest", &longest), root);
+    assert_eq!(fs.add_symlink(root, "longer", &format!("{longest}t")), root);
+    assert!(fs.child(root, "longer").is_none());
 }
 
 #[test]
@@ -253,6 +281,46 @@ fn node_names_count_toward_the_byte_cap() {
     assert_eq!(fs.mkdir(root, &fourth, 0o755, 0, 0), root);
     assert!(fs.child(root, &fourth).is_none());
     assert_eq!(fs.touch(root, &fourth, 0, 0), root);
+}
+
+#[test]
+fn a_rename_past_the_byte_cap_is_refused() {
+    let mut fs = Vfs::new();
+    let root = fs.root();
+    let stem = "n".repeat(MAX_VFS_BYTES / 4);
+    let ids: Vec<_> = (0..4)
+        .map(|i| fs.mkdir(root, &format!("d{i}"), 0o755, 0, 0))
+        .collect();
+
+    for (i, &id) in ids[..3].iter().enumerate() {
+        assert!(fs.rename(id, root, &format!("{stem}{i}")));
+    }
+    let fourth = format!("{stem}3");
+    assert!(!fs.rename(ids[3], root, &fourth));
+    assert_eq!(fs.child(root, "d3"), Some(ids[3]), "it keeps its old name");
+
+    assert!(fs.rename(ids[0], root, "short"));
+    assert!(fs.rename(ids[3], root, &fourth), "the old name is released");
+}
+
+#[test]
+fn renames_and_unlinks_keep_the_byte_count_exact() {
+    let mut fs = Vfs::new();
+    let root = fs.root();
+    let held = |fs: &Vfs| -> usize {
+        let bytes = |node: &Node| node.name.len() + node.file_bytes().map_or(0, |b| b.len());
+        fs.nodes.iter().map(bytes).sum()
+    };
+    let a = fs.add_file(root, "a", &b"data"[..], 0o644, 0, 0);
+    fs.add_file(root, "replaced", &b"old"[..], 0o644, 0, 0);
+
+    for name in ["longer-name", "b", "b", "replaced", "a"] {
+        assert!(fs.rename(a, root, name));
+        assert_eq!(fs.content_bytes, held(&fs), "renamed to {name}");
+    }
+    // An unlinked node stays in the arena, so its bytes stay counted.
+    fs.unlink(root, "a");
+    assert_eq!(fs.content_bytes, held(&fs));
 }
 
 #[test]
