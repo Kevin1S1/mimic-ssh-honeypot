@@ -50,13 +50,12 @@ impl Vfs {
         &mut self,
         parent: NodeId,
         name: &str,
-        contents: impl Into<Vec<u8>>,
+        contents: impl Into<Vec<u8>> + AsRef<[u8]>,
         perms: u32,
         uid: u32,
         gid: u32,
     ) -> NodeId {
-        let contents = contents.into();
-        let new_len = contents.len();
+        let new_len = contents.as_ref().len();
         let existing = self.child(parent, name);
 
         let old_len = existing
@@ -68,7 +67,9 @@ impl Vfs {
         if self.content_bytes - old_len + new_len > MAX_VFS_BYTES {
             return existing.unwrap_or(parent);
         }
-        let kind = NodeKind::File { contents };
+        let kind = NodeKind::File {
+            contents: contents.into(),
+        };
         let meta = Metadata::new(S_IFREG, perms, uid, gid);
         if let Some(existing) = existing {
             self.nodes[existing].kind = kind;

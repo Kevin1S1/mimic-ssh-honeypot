@@ -1,9 +1,13 @@
 use super::digest::finish_sha256_hex;
+use super::{growth_cost, MAX_INLINE_COST};
 use sha2::{Digest, Sha256};
 
 const ACK: u8 = 0;
 const MAX_CONTROL_LINE: usize = 8192;
 const MAX_SCP_DEPTH: usize = 32;
+
+// The body is hashed byte by byte, which takes longer than copying it.
+const MAX_INLINE_BODY: usize = 64 * 1024;
 
 // NAME_MAX. Every file repeats the names of all directories above it, so long
 // ones would multiply. Longer names are cut, not refused, to keep the payload.
@@ -173,6 +177,18 @@ impl ScpSink {
 
     pub fn recursive(&self) -> bool {
         self.recursive
+    }
+
+    /// Whether `data` only continues the current file and is cheap enough for the
+    /// async worker.
+    pub fn is_light(&self, data: &[u8]) -> bool {
+        self.file.as_ref().is_some_and(|file| {
+            let received = data.len() as u64;
+            let end = (file.data.len() as u64 + received).min(self.max_bytes);
+            received <= file.remaining
+                && data.len() <= MAX_INLINE_BODY
+                && growth_cost(&file.data, end) <= MAX_INLINE_COST
+        })
     }
 
     /// Reads up to the end of the next file and returns it with the unread

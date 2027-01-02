@@ -621,9 +621,22 @@ impl MimicHandler {
 // loop and every other session for that long.
 fn off_the_reactor<T>(work: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
+    #[cfg(test)]
+    tests::LEFT_THE_REACTOR.with(|count| count.set(count.get() + 1));
     match Handle::current().runtime_flavor() {
         RuntimeFlavor::MultiThread => tokio::task::block_in_place(work),
         _ => work(),
+    }
+}
+
+// Leaving the reactor hands the worker to another thread. Doing that for every
+// packet of a transfer starts so many threads that their allocator arenas can
+// use up the memory of the container.
+fn off_the_reactor_unless<T>(light: bool, work: impl FnOnce() -> T) -> T {
+    if light {
+        work()
+    } else {
+        off_the_reactor(work)
     }
 }
 

@@ -1,4 +1,5 @@
 use super::digest::{finish_sha256_hex, sha256_hex};
+use super::{growth_cost, MAX_INLINE_COST};
 use crate::shell::Shell;
 use crate::vfs::{Metadata, NodeKind, Vfs, DEFAULT_FILE_MODE, S_IFDIR, S_IFREG};
 use sha2::{Digest, Sha256};
@@ -171,6 +172,56 @@ impl SftpSession {
         self.buffered_bytes.saturating_add(extra) <= Self::buffer_cap(max_upload_bytes)
     }
 
+    pub fn buffer(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    /// Whether all requests waiting together are cheap enough for the async
+    /// worker. The costs are summed, because one packet can carry many requests
+    /// that are harmless on their own.
+    pub fn is_light(&self, max_upload_bytes: u64) -> bool {
+        let mut cursor = self.buf.as_slice();
+        let mut cost = 0;
+        while let Some(len) = get_u32(&mut cursor) {
+            let len = len as usize;
+            if len > MAX_SFTP_PACKET_LEN {
+                return false;
+            }
+            let Some((request, rest)) = cursor.split_at_checked(len) else {
+                break;
+            };
+            let Some(request_cost) = self.inline_cost(request, max_upload_bytes) else {
+                return false;
+            };
+            cost = (cost + MAX_READ_CHUNK).saturating_add(request_cost);
+            if cost > MAX_INLINE_COST {
+                return false;
+            }
+            cursor = rest;
+        }
+        true
+    }
+
+    /// The bytes a READ or WRITE fills or moves beyond its own data, or nothing
+    /// for a request that never runs on the async worker.
+    fn inline_cost(&self, request: &[u8], max_upload_bytes: u64) -> Option<usize> {
+        let (&kind, mut cursor) = request.split_first()?;
+        let _id = get_u32(&mut cursor)?;
+        let handle = self.handles.get(get_bytes(&mut cursor)?)?;
+        let offset = get_u64(&mut cursor)?;
+        match (kind, handle) {
+            (SSH_FXP_READ, SftpHandle::ReadFile { .. }) => Some(0),
+            (SSH_FXP_WRITE, SftpHandle::WriteFile { data, .. }) => {
+                let chunk = get_bytes(&mut cursor)?;
+                let end = offset
+                    .saturating_add(chunk.len() as u64)
+                    .min(max_upload_bytes);
+                Some(growth_cost(data, end))
+            }
+            _ => None,
+        }
+    }
+
     /// Runs at least one complete request, then stops at the deadline, at
     /// `MAX_SFTP_BATCH_RESPONSE` or at a completed upload. An upload no longer
     /// counts towards `buffered_bytes`, so the caller has to store it before
@@ -185,7 +236,7 @@ impl SftpSession {
         let mut out = Vec::new();
         let mut completed = Vec::new();
 
-        self.buf.extend_from_slice(data);
+        self.buffer(data);
 
         let mut read_pos = 0;
         while self.buf.len() - read_pos >= 4 {
@@ -256,9 +307,14 @@ impl SftpSession {
                     let (dir_path, _) = Vfs::split_path(&dest_path);
 
                     if let Some(parent) = shell.vfs.mkdir_p(dir_path, 0o755, shell.uid, shell.gid) {
-                        shell
-                            .vfs
-                            .add_file(parent, &name, data.clone(), mode, shell.uid, shell.gid);
+                        shell.vfs.add_file(
+                            parent,
+                            &name,
+                            data.as_slice(),
+                            mode,
+                            shell.uid,
+                            shell.gid,
+                        );
                     }
                     let payload_sha256 = payload_digest(hasher, out_of_order, &data);
                     completed.push(SftpCompletedUpload {
@@ -643,7 +699,7 @@ impl SftpSession {
                             shell.vfs.add_file(
                                 parent,
                                 &name,
-                                data.clone(),
+                                data.as_slice(),
                                 mode,
                                 shell.uid,
                                 shell.gid,

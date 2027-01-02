@@ -122,9 +122,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 - Several ways for a logged-in client to fill memory or hold up other sessions
   are closed (#145):
-  - The SFTP requests or SCP files in one packet share a time limit of 2 s and
-    run off the async worker. If more are left after that, or if the SFTP replies
-    to one packet pass 8 MiB, the channel is closed.
+  - The SFTP requests or SCP files in one packet share a time limit of 2 s, and
+    expensive ones run off the async worker. If more are left after that, or if
+    the SFTP replies to one packet pass 8 MiB, the channel is closed.
   - SFTP and SCP uploads are stored one at a time. One small packet could make
     the sensor hold many of them in memory.
   - Open SFTP directory listings share 16 MiB per session. They were not limited.

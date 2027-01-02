@@ -1,7 +1,7 @@
 use super::terminal::{BACKSPACE, CTRL_C, DELETE};
 use super::{
-    off_the_reactor, send_if_any, MimicHandler, MAX_COMMAND_LEN, MAX_PENDING_OUTPUT_BYTES,
-    QUEUED_WRITE_OVERHEAD_BYTES,
+    off_the_reactor, off_the_reactor_unless, send_if_any, MimicHandler, MAX_COMMAND_LEN,
+    MAX_PENDING_OUTPUT_BYTES, QUEUED_WRITE_OVERHEAD_BYTES,
 };
 use crate::shell::line::{is_continuation, Reaction};
 use russh::server::Session;
@@ -144,12 +144,16 @@ impl MimicHandler {
             return None;
         }
         let deadline = deadline.min(self.session_deadline);
-        off_the_reactor(|| {
+        let max_bytes = self.config.max_upload_bytes;
+        let sftp = self.sftp.as_mut().expect("sftp active");
+        sftp.buffer(data);
+        // The first use of the shell builds the whole filesystem.
+        let light = self.shell.is_some() && sftp.is_light(max_bytes);
+        off_the_reactor_unless(light, || {
             let _ = self.shell();
-            let max_bytes = self.config.max_upload_bytes;
             let shell = self.shell.as_mut().expect("shell just initialised");
             let sftp = self.sftp.as_mut().expect("sftp active");
-            let batch = sftp.run_requests(data, shell, max_bytes, deadline.into_std());
+            let batch = sftp.run_requests(&[], shell, max_bytes, deadline.into_std());
             for upload in batch.uploads {
                 self.store_sftp_upload(upload);
             }
@@ -175,7 +179,8 @@ impl MimicHandler {
     /// The acknowledgements and whether data is left because the packet's or
     /// the session's time is up.
     pub(super) fn run_scp(&mut self, data: &[u8], deadline: Instant) -> (Vec<u8>, bool) {
-        off_the_reactor(|| {
+        let light = self.scp.as_ref().is_some_and(|sink| sink.is_light(data));
+        off_the_reactor_unless(light, || {
             let mut acks = Vec::new();
             let mut unread = data;
             while !unread.is_empty() && !self.session_expired() {

@@ -181,7 +181,7 @@ impl MimicHandler {
         let id = shell.vfs.add_file(
             parent,
             &name,
-            file.data.clone(),
+            file.data.as_slice(),
             file.mode & 0o7777,
             uid,
             gid,

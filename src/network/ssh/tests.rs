@@ -15,6 +15,10 @@ use tokio::time::Instant;
 type ClientHandle = russh::client::Handle<TestClient>;
 type ClientChannel = russh::Channel<russh::client::Msg>;
 
+thread_local! {
+    pub(super) static LEFT_THE_REACTOR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct TestDir(PathBuf);
 
 impl TestDir {
@@ -1518,8 +1522,13 @@ fn sftp_open(path: &str, flags: u32) -> Vec<u8> {
 }
 
 fn sftp_write(handle: u32, data: &[u8]) -> Vec<u8> {
+    sftp_write_at(handle, 0, data)
+}
+
+fn sftp_write_at(handle: u32, offset: usize, data: &[u8]) -> Vec<u8> {
     let handle = sftp_string(&handle.to_be_bytes());
-    sftp_request(SFTP_WRITE, &[&handle, &[0; 8], &sftp_string(data)])
+    let offset = (offset as u64).to_be_bytes();
+    sftp_request(SFTP_WRITE, &[&handle, &offset, &sftp_string(data)])
 }
 
 fn sftp_close(handle: u32) -> Vec<u8> {
@@ -1605,6 +1614,117 @@ async fn scp_data_does_not_hold_up_other_tasks() {
         other.is_finished()
     });
     assert!(session.await.expect("session task"), "the worker was held");
+}
+
+fn times_off_the_reactor(work: impl FnOnce()) -> usize {
+    let before = LEFT_THE_REACTOR.get();
+    work();
+    LEFT_THE_REACTOR.get() - before
+}
+
+fn sftp_hops(handler: &mut MimicHandler, packet: &[u8]) -> usize {
+    let later = Instant::now() + AMPLE_TIME;
+    times_off_the_reactor(|| {
+        handler.run_sftp_batch(packet, later);
+    })
+}
+
+fn scp_hops(handler: &mut MimicHandler, packet: &[u8]) -> usize {
+    let later = Instant::now() + AMPLE_TIME;
+    times_off_the_reactor(|| {
+        handler.run_scp(packet, later);
+    })
+}
+
+const MIB: usize = 1024 * 1024;
+
+#[tokio::test]
+async fn ordinary_sftp_packets_stay_on_the_reactor() {
+    let mut handler = sftp_handler();
+    let open = [
+        sftp_open("/tmp/up", SFTP_FOR_WRITING),
+        sftp_open("/etc/passwd", SFTP_FOR_READING),
+    ];
+    assert_eq!(sftp_hops(&mut handler, &open.concat()), 1);
+
+    let append = sftp_write(1, &[7; 4096]);
+    let (head, tail) = append.split_at(100);
+    for packet in [head, tail, &sftp_read(2), &sftp_read(2).repeat(32)] {
+        assert_eq!(sftp_hops(&mut handler, packet), 0);
+    }
+}
+
+#[tokio::test]
+async fn expensive_sftp_packets_leave_the_reactor() {
+    let mut handler = sftp_handler();
+    let opens: Vec<u8> = (0..4)
+        .flat_map(|n| sftp_open(&format!("/tmp/{n}"), SFTP_FOR_WRITING))
+        .chain(sftp_open("/etc/passwd", SFTP_FOR_READING))
+        .collect();
+    sftp_hops(&mut handler, &opens);
+
+    let gaps_that_add_up: Vec<u8> = (1..=3)
+        .flat_map(|handle| sftp_write_at(handle, MIB / 3, b"x"))
+        .collect();
+    let one_large_gap = sftp_write_at(4, 7 * MIB, b"x");
+    for packet in [
+        gaps_that_add_up,
+        one_large_gap,
+        sftp_read(5).repeat(33),
+        [sftp_read(5), sftp_path_request(SFTP_STAT, "/etc")].concat(),
+        sftp_close(4),
+        sftp_read(99),
+        (512 * 1024_u32).to_be_bytes().to_vec(),
+    ] {
+        assert_eq!(sftp_hops(&mut handler, &packet), 1);
+    }
+}
+
+#[tokio::test]
+async fn the_first_sftp_packet_builds_the_shell_off_the_reactor() {
+    let mut handler = sftp_handler();
+    assert_eq!(sftp_hops(&mut handler, &[0]), 1);
+    assert_eq!(sftp_hops(&mut handler, &[0]), 0);
+}
+
+#[tokio::test]
+async fn a_large_upload_rarely_leaves_the_reactor() {
+    const CHUNK: usize = 32 * 1024;
+    let chunk = [7; CHUNK];
+    let size = 9 * MIB;
+
+    let mut handler = sftp_handler();
+    sftp_hops(&mut handler, &sftp_open("/tmp/up", SFTP_FOR_WRITING));
+    let sftp: usize = (0..size / CHUNK)
+        .map(|n| sftp_hops(&mut handler, &sftp_write_at(1, n * CHUNK, &chunk)))
+        .sum();
+
+    let mut handler = handler_with(Config::default(), Arc::default());
+    scp_hops(&mut handler, format!("C0644 {size} up\n").as_bytes());
+    let scp: usize = (0..size / CHUNK)
+        .map(|_| scp_hops(&mut handler, &chunk))
+        .sum();
+
+    assert_eq!((sftp, scp), (3, 3), "only to move a buffer over 1 MiB");
+}
+
+#[tokio::test]
+async fn only_scp_data_within_a_file_stays_on_the_reactor() {
+    let dir = TestDir::new("scp-reactor");
+    let mut handler = test_handler(dir.path().to_path_buf(), 1024);
+    for (packet, hops) in [
+        (&b"C0644 4 a\n"[..], 1),
+        (b"12", 0),
+        (b"34", 0),
+        (b"\0", 1),
+        (b"C0644 2 b\n", 1),
+        (b"12\0", 1),
+        (b"C0644 900000 c\n", 1),
+        (&[7; 64 * 1024], 0),
+        (&[7; 64 * 1024 + 1], 1),
+    ] {
+        assert_eq!(scp_hops(&mut handler, packet), hops);
+    }
 }
 
 #[tokio::test]
